@@ -29,6 +29,7 @@ pub enum Kind {
     Webp,
     Gif,
     Raw,
+    Photoshop,
     Image,
     Video,
     Other,
@@ -146,6 +147,8 @@ fn kind(path: &Path) -> std::io::Result<Kind> {
         Gif
     } else if b.starts_with(b"BM") {
         Bmp
+    } else if b.starts_with(b"8BPS") {
+        Photoshop
     } else if b.starts_with(b"FUJIFILMCCD-RAW") {
         Raw
     } else if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {

@@ -6,12 +6,55 @@ use crate::{
     video,
 };
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 
 pub enum Decision {
     Candidate(PathBuf, &'static str),
     Keep(&'static str),
     Skip(&'static str),
+}
+
+fn photoshop_document(path: &Path) -> io::Result<Option<Decision>> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut header = [0; 26];
+    let n = size.min(header.len() as u64) as usize;
+    file.read_exact(&mut header[..n])?;
+    if !header[..n].starts_with(b"8BPS") {
+        return Ok(None);
+    }
+    let incomplete = Some(Decision::Skip("incompletePhotoshop"));
+    let version = u16::from_be_bytes([header[4], header[5]]);
+    if n < header.len() || !matches!(version, 1 | 2) {
+        return Ok(incomplete);
+    }
+    // Color-mode data, image resources, and layer/mask data are length-prefixed.
+    // Only the last length is widened to 64 bits in PSB. Seek over the payloads.
+    let mut offset = header.len() as u64;
+    for width in [4, 4, if version == 2 { 8 } else { 4 }] {
+        if size - offset < width as u64 {
+            return Ok(incomplete);
+        }
+        let mut length = [0; 8];
+        file.read_exact(&mut length[8 - width..])?;
+        offset += width as u64;
+        let length = u64::from_be_bytes(length);
+        if length > size - offset {
+            return Ok(incomplete);
+        }
+        offset += length;
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    // The composite image starts with a two-byte compression method.
+    Ok(if size - offset < 2 {
+        incomplete
+    } else {
+        Some(Decision::Keep("photoshop"))
+    })
 }
 
 pub fn encode(
@@ -21,10 +64,19 @@ pub fn encode(
     stage: &Path,
     options: Options,
 ) -> Result<Decision> {
+    // Older saved queues classified design files as generic images or other files.
+    if matches!(
+        entry.kind,
+        Kind::Photoshop | Kind::Other | Kind::Image | Kind::Suspect
+    ) {
+        if let Some(document) = photoshop_document(src)? {
+            return Ok(document);
+        }
+    }
     match entry.kind {
         Kind::Other => Ok(Decision::Skip("nonMedia")),
         Kind::Link => Ok(Decision::Skip("link")),
-        Kind::Suspect | Kind::Unreadable => Ok(Decision::Skip("damaged")),
+        Kind::Photoshop | Kind::Suspect | Kind::Unreadable => Ok(Decision::Skip("damaged")),
         Kind::Video => video::encode(r, entry, src, stage, options),
         _ => picture::encode(r, entry, src, stage, options),
     }
@@ -118,6 +170,42 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn protects_photoshop_documents_and_identifies_truncated_cached_copies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("drawing.cache");
+        for version in [1_u16, 2] {
+            let mut data = b"8BPS".to_vec();
+            data.extend(version.to_be_bytes());
+            data.extend([0; 6]);
+            data.extend_from_slice(b"\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03");
+            data.extend_from_slice(b"\0\0\0\0\0\0\0\0"); // empty color and resource sections
+            let layer_offset = data.len();
+            let width = if version == 2 { 8 } else { 4 };
+            data.resize(layer_offset + width, 0); // no layers, one RGB pixel
+            data.extend_from_slice(b"\0\0\xff\x80\0");
+            std::fs::write(&path, &data)?;
+            assert_eq!(Scan::read(dir.path())?.files[0].kind, Kind::Photoshop);
+            assert!(matches!(
+                photoshop_document(&path)?,
+                Some(Decision::Keep("photoshop"))
+            ));
+            data[layer_offset..layer_offset + width].fill(0xff);
+            std::fs::write(&path, &data)?;
+            assert!(matches!(
+                photoshop_document(&path)?,
+                Some(Decision::Skip("incompletePhotoshop"))
+            ));
+            std::fs::write(&path, &data[..layer_offset + width - 1])?;
+            assert!(matches!(
+                photoshop_document(&path)?,
+                Some(Decision::Skip("incompletePhotoshop"))
+            ));
+        }
+        std::fs::write(&path, b"an unrelated file")?;
+        assert!(photoshop_document(&path)?.is_none());
         Ok(())
     }
     #[test]

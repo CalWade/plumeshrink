@@ -28,6 +28,14 @@ export const labels: Record<string, string> = {
     "相机底片已原样保留，方便以后调色。",
     "The camera original is intact for future editing.",
   ),
+  photoshop: t(
+    "已原样保留 Photoshop 工程文件，方便继续编辑图层。",
+    "Kept the Photoshop document with its editable layers.",
+  ),
+  incompletePhotoshop: t(
+    "Photoshop 工程文件不完整，已保留现有文件。请从来源重新下载完整原件。",
+    "The Photoshop document is incomplete. Kept the available file. Download the full original from its source.",
+  ),
   modern: t(
     "原图已采用紧凑格式，已原样保留。",
     "The image already uses a compact format.",
