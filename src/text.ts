@@ -24,6 +24,7 @@ export const labels: Record<string, string> = {
   cameraVideo: t("保留拍摄原片，方便日后编辑。", "Kept the camera original for editing."),
   lowRate: t("视频已经很紧凑，再压缩容易损失细节。", "The video is already compact. Re-encoding could lose detail."),
   alphaVideo: t("保留原视频的透明背景。", "Kept the transparent background."),
+  hardwareUnavailable: t("这台 Mac 的硬件编码器当前不可用，已保留原片。", "Hardware encoding is unavailable on this Mac. Kept the original."),
   hdr: t("保留原片的高光与色彩信息。", "Kept the original highlight and color information."),
   lossless: t("已无损压缩并校验还原结果。", "Compressed losslessly and verified the decoded result."),
   photo: t("已压缩图片，并核对拍摄信息。", "Compressed the image and checked its metadata."),

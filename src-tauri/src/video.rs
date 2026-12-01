@@ -209,7 +209,13 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
         return Ok(Keep("lowRate"));
     }
     let pix = field(s, "pix_fmt");
-    if !archive && (pix.starts_with("yuva") || pix.starts_with("gbrap") || pix.ends_with("gba")) {
+    if !archive
+        && [
+            "yuva", "gbrap", "rgba", "bgra", "argb", "abgr", "ya", "ayuv", "vuya", "pal8",
+        ]
+        .iter()
+        .any(|prefix| pix.starts_with(prefix))
+    {
         return Ok(Keep("alphaVideo"));
     }
     let hdr = hdr_data(r, src)?;
@@ -254,11 +260,18 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
             "main10",
             "-pix_fmt:v:0",
             "p010le",
-            "-q:v:0",
-            "65",
             "-tag:v:0",
             "hvc1",
         ]);
+        if cfg!(target_arch = "aarch64") {
+            cmd.args(["-q:v:0", "65"]);
+        } else {
+            let samples = number(&s["width"]) * number(&s["height"]) * fps(s);
+            let bitrate = (samples * 0.1)
+                .min(rate.max(200_000.0) * 0.85)
+                .max(128_000.0);
+            cmd.arg("-b:v:0").arg((bitrate.round() as u64).to_string());
+        }
     } else {
         cmd.args([
             "-c:v:0",
@@ -290,7 +303,18 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
         cmd.args(["-movflags", "+use_metadata_tags+faststart"]);
     }
     cmd.args(["-progress", "pipe:1", "-nostats"]).arg(&target);
-    r.execute(&mut cmd, Some(duration))?;
+    if let Err(error) = r.execute(&mut cmd, Some(duration)) {
+        if !archive
+            && o.speed == Speed::Fast
+            && error
+                .to_string()
+                .to_lowercase()
+                .contains("cannot create compression session")
+        {
+            return Ok(Keep("hardwareUnavailable"));
+        }
+        return Err(error);
+    }
     metadata::inherit(r, src, &target, false).context("metadata")?;
     let encoded = probe(r, &target)?;
     verify_streams(&input, &encoded)?;
@@ -393,6 +417,11 @@ mod codec_tests {
                 },
             )
             .with_context(|| format!("route {codec}"))?;
+            if matches!(result, Decision::Keep("hardwareUnavailable")) {
+                assert_eq!(speed, Speed::Fast);
+                eprintln!("VideoToolbox unavailable on this machine or architecture; verified original retention");
+                continue;
+            }
             let Decision::Candidate(file, _) = result else {
                 bail!("expected encoded {codec}");
             };
