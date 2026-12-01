@@ -1,3 +1,4 @@
+mod adobe;
 mod media;
 mod metadata;
 mod model;

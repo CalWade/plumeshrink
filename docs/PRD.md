@@ -139,6 +139,8 @@
 | 3. macOS 扩展属性克隆 | Rust 调用 Darwin `copyfile`，使用 `COPYFILE_XATTR` 标志。 | Finder 颜色标签、简介中的文件注释、隔空投送或下载来源记录。 |
 | 4. 对齐文件系统时间戳 | Rust 后端读取源文件的创建时间和修改时间，并通过 macOS 文件系统 API 写入目标文件。 | Finder 列表使用的创建时间和修改时间。 |
 
+JPEG 写入 AVIF 时，将 Photoshop 图像资源块完整复制到 EXIF 的 PhotoshopSettings 字段，回读校验 SHA-256，保留其中的缩略图、编辑设置及 IPTC 信息。独立的旧式 IPTC 记录可写入 IPTC-NAA 字段。需要复写时整包复制 XMP，并核对不同标准中各自的作者和关键词。
+
 ### 4.3 目录完整性与特殊文件
 
 - **Photoshop 工程**。按文件头识别 PSD 和 PSB，保留原件及可编辑图层。若文件声明的数据区超出实际文件长度，保留已有内容，报告提示重新取得完整原件。这也适用于扩展名为 `.larkcache` 的本地缓存。

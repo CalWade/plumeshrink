@@ -1,4 +1,4 @@
-use crate::process::Runner;
+use crate::{adobe::Resources, process::Runner};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
@@ -44,42 +44,41 @@ const STRUCTURAL: &[&str] = &[
     "PreviewImageStart",
 ];
 
-fn read(runner: &Runner, path: &Path) -> Result<Tags> {
-    let data = runner.run(
-        runner
-            .tools
-            .command("exiftool")
-            .args([
-                "-j",
-                "-G1",
-                "-n",
-                "-a",
-                "-struct",
-                "-b",
-                "-EXIF:all",
-                "-XMP:all",
-                "-IPTC:all",
-                "-MakerNotes:all",
-                "-ICC_Profile",
-                "-ColorPrimaries",
-                "-TransferCharacteristics",
-                "-ContentIdentifier",
-                "-GPSCoordinates",
-                "-Artist",
-                "-Author",
-                "-Copyright",
-                "-Title",
-                "-Description",
-                "-Keywords",
-                "-CreationDate",
-                "-CreateDate",
-                "-ModifyDate",
-                "-Make",
-                "-Model",
-                "-LocationInformation",
-            ])
-            .arg(path),
-    )?;
+fn read(runner: &Runner, path: &Path, photoshop: bool) -> Result<Tags> {
+    let mut command = runner.tools.command("exiftool");
+    command.args([
+        "-j",
+        "-G1",
+        "-n",
+        "-a",
+        "-struct",
+        "-b",
+        "-EXIF:all",
+        "-XMP:all",
+        "-IPTC:all",
+        "-MakerNotes:all",
+        "-ICC_Profile",
+        "-ColorPrimaries",
+        "-TransferCharacteristics",
+        "-ContentIdentifier",
+        "-GPSCoordinates",
+        "-Artist",
+        "-Author",
+        "-Copyright",
+        "-Title",
+        "-Description",
+        "-Keywords",
+        "-CreationDate",
+        "-CreateDate",
+        "-ModifyDate",
+        "-Make",
+        "-Model",
+        "-LocationInformation",
+    ]);
+    if photoshop {
+        command.arg("-Photoshop:all");
+    }
+    let data = runner.run(command.arg(path))?;
     let json: Vec<BTreeMap<String, Value>> = serde_json::from_slice(&data)?;
     let mut tags = Tags::new();
     for (key, value) in json.into_iter().next().context("metadata")? {
@@ -98,7 +97,7 @@ fn read(runner: &Runner, path: &Path) -> Result<Tags> {
             continue;
         }
         // XMP namespaces may define unrelated tags with the same short name.
-        let key = if group.starts_with("XMP-") || group == "IPTC" {
+        let key = if group.starts_with("XMP-") || matches!(group, "IPTC" | "Photoshop") {
             key
         } else {
             name.to_owned()
@@ -135,7 +134,8 @@ pub fn has_content_credentials(runner: &Runner, source: &Path) -> Result<bool> {
 }
 
 pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Result<()> {
-    let mut source_tags = read(runner, source)?;
+    let avif = target.extension().is_some_and(|ext| ext == "avif");
+    let mut source_tags = read(runner, source, avif)?;
     if matches!(
         target.extension().and_then(|v| v.to_str()),
         Some("mkv" | "mp4")
@@ -151,19 +151,29 @@ pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Res
     if live && !source_tags.contains_key("ContentIdentifier") {
         bail!("livePhoto")
     }
-    if !source_tags.is_empty() && !contains(&source_tags, &read(runner, target)?) {
-        runner.run(
-            runner
-                .tools
-                .command("exiftool")
-                .args(["-overwrite_original", "-TagsFromFile"])
-                .arg(source)
-                .args(["-all:all", "-icc_profile"])
-                .arg(target),
-        )?;
-        if !contains(&source_tags, &read(runner, target)?) {
+    let photoshop = if avif {
+        Resources::copy_to_avif(runner, source, target)?
+    } else {
+        None
+    };
+    if !source_tags.is_empty() && !contains(&source_tags, &read(runner, target, avif)?) {
+        let mut write = runner.tools.command("exiftool");
+        write
+            .args(["-overwrite_original", "-TagsFromFile"])
+            .arg(source)
+            .args(["-all:all", "-icc_profile"]);
+        if avif {
+            // AVIF can carry legacy IPTC in its EXIF item. Copy the original XMP
+            // packet as a block so a field-level rewrite doesn't change its history.
+            write.args(["-XMP", "-IFD0:IPTC-NAA<IPTC"]);
+        }
+        runner.run(write.arg(target))?;
+        if !contains(&source_tags, &read(runner, target, avif)?) {
             bail!("metadata")
         }
+    }
+    if let Some(resources) = photoshop {
+        resources.verify(runner, target)?;
     }
     if jxl_icc {
         let profile = target.with_file_name("original.icc");

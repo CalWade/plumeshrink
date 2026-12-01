@@ -133,6 +133,13 @@ mod tests {
                     "-GPSLatitudeRef=N",
                     "-GPSLongitude=121.47",
                     "-GPSLongitudeRef=E",
+                    "-IPTC:CodedCharacterSet=UTF8",
+                    "-IPTC:By-line=Legacy IPTC author",
+                    "-IPTC:Keywords=车展",
+                    "-IPTC:Keywords+=Prototype",
+                    "-Photoshop:GlobalAngle=135",
+                    "-XMP-dc:Creator=XMP author",
+                    "-XMP-x:XMPToolkit=Original editing tool",
                 ])
                 .arg(&src),
         )?;
@@ -161,6 +168,14 @@ mod tests {
             )?;
             assert_eq!(String::from_utf8(artist)?.trim(), "Plume QA");
             if mode == Mode::Everyday {
+                for tag in ["-IPTC:By-line", "-IPTC:Keywords", "-Photoshop:all", "-XMP"] {
+                    let field = |path: &Path| {
+                        runner.run(tools.command("exiftool").args(["-b", tag]).arg(path))
+                    };
+                    let original = field(&src)?;
+                    assert!(!original.is_empty(), "{tag}");
+                    assert_eq!(field(&output)?, original, "{tag}");
+                }
                 let info = runner.run(tools.command("avifdec").arg("--info").arg(&output))?;
                 assert!(String::from_utf8(info)?.contains("10"));
             } else {

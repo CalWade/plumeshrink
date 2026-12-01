@@ -63,11 +63,19 @@ impl Tools {
         bail!("enginesMissing")
     }
     pub fn command(&self, name: &str) -> Command {
+        if name == "exiftool" {
+            return self.exiftool(Path::new(""));
+        }
+        self.engine(name)
+    }
+    fn engine(&self, name: &str) -> Command {
         let mut cmd = Command::new(self.bin.join(name));
         cmd.env("LC_ALL", "C").stdin(Stdio::null());
-        if name == "exiftool" {
-            cmd.args(["-config", ""]);
-        }
+        cmd
+    }
+    pub fn exiftool(&self, config: &Path) -> Command {
+        let mut cmd = self.engine("exiftool");
+        cmd.arg("-config").arg(config);
         cmd
     }
     pub fn validate(&self) -> Result<()> {
