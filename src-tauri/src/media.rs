@@ -121,6 +121,108 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn live_photo_preserves_the_paired_names_identifier_and_original_movie() -> Result<()> {
+        use crate::{model::Status, store::Store};
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("trip");
+        fs::create_dir(&root)?;
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
+        let control = Control::default();
+        let r = Runner {
+            tools: &tools,
+            control: &control,
+            volume: temp.path(),
+            progress: &|_| {},
+        };
+        let photo = root.join("IMG_0042.jpg");
+        let movie = root.join("IMG_0042.mov");
+        r.run(
+            tools
+                .command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=640x480",
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "1",
+                ])
+                .arg(&photo),
+        )?;
+        // Synthetic JPEG APP1 with a single Apple maker-note ContentIdentifier.
+        let app1 = include_bytes!("../tests/fixtures/live-photo-app1.bin");
+        let jpeg = fs::read(&photo)?;
+        fs::write(&photo, [&jpeg[..2], app1.as_slice(), &jpeg[2..]].concat())?;
+        let id = "3F7CD187-A82A-4D15-A5B0-F3B8413421CF";
+        r.run(
+            tools
+                .command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=128x96:rate=5",
+                    "-t",
+                    "0.4",
+                    "-c:v",
+                    "prores_ks",
+                ])
+                .arg(&movie),
+        )?;
+        r.run(
+            tools
+                .command("exiftool")
+                .arg("-overwrite_original")
+                .arg(format!("-Keys:ContentIdentifier={id}"))
+                .arg(&movie),
+        )?;
+        for mode in [Mode::Archive, Mode::Everyday] {
+            let scan = Scan::read(&root)?;
+            assert!(scan.files.iter().all(|e| e.live));
+            let store = Store::create(
+                &temp.path().join("state"),
+                scan,
+                Options {
+                    mode,
+                    output: Output::Mirror,
+                    speed: Speed::Compact,
+                },
+            )?;
+            store.directories()?;
+            let still = store.run_file(0, &r)?;
+            let clip = store.run_file(1, &r)?;
+            assert_eq!(clip.status, Status::Kept);
+            let dest = &store.manifest.output;
+            let new_still = dest.join(still.result.unwrap());
+            let new_clip = dest.join(clip.result.unwrap());
+            assert_eq!(new_still.file_stem(), new_clip.file_stem());
+            assert_eq!(fs::read(&new_clip)?, fs::read(&movie)?);
+            if mode == Mode::Archive {
+                assert_eq!(fs::read(&new_still)?, fs::read(&photo)?);
+            } else {
+                assert_eq!(still.status, Status::Compressed);
+            }
+            for path in [&new_still, &new_clip] {
+                let found = r.run(
+                    tools
+                        .command("exiftool")
+                        .args(["-s3", "-ContentIdentifier"])
+                        .arg(path),
+                )?;
+                assert_eq!(String::from_utf8(found)?.trim(), id);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn animation_preserves_every_frame_and_delay() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let src = folder.path().join("motion.gif");
