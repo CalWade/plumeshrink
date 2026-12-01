@@ -121,6 +121,15 @@ fn contains(source: &Tags, target: &Tags) -> bool {
 
 pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Result<()> {
     let mut source_tags = read(runner, source)?;
+    if matches!(
+        target.extension().and_then(|v| v.to_str()),
+        Some("mkv" | "mp4")
+    ) {
+        // QuickTime and Matroska expose video color fields under different tag names.
+        // The video path compares ffprobe's normalized primaries, transfer, matrix and range.
+        source_tags.remove("ColorPrimaries");
+        source_tags.remove("TransferCharacteristics");
+    }
     // JPEG XL stores its original ICC inside the codestream, outside ExifTool's tag view.
     let jxl_icc = target.extension().is_some_and(|s| s == "jxl")
         && source_tags.remove("ICC_Profile").is_some();

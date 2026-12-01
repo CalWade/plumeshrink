@@ -385,12 +385,20 @@ mod codec_tests {
                     "lavfi",
                     "-i",
                     "sine=frequency=440:sample_rate=48000",
+                    "-vf",
+                    "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
                     "-t",
                     "1",
                     "-pix_fmt",
                     "yuv422p10le",
                     "-c:v",
                     "prores_ks",
+                    "-color_trc",
+                    "arib-std-b67",
+                    "-color_primaries",
+                    "bt2020",
+                    "-colorspace",
+                    "bt2020nc",
                     "-c:a",
                     "aac",
                     "-metadata:s:a:0",
@@ -427,6 +435,8 @@ mod codec_tests {
             };
             let info = probe(&r, &file)?;
             assert_eq!(info["streams"][0]["codec_name"], codec);
+            assert_eq!(info["streams"][0]["color_transfer"], "arib-std-b67");
+            assert_eq!(info["streams"][0]["color_primaries"], "bt2020");
             assert_eq!(info["streams"][1]["tags"]["language"], "eng");
         }
         Ok(())
