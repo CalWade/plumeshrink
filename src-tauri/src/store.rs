@@ -202,6 +202,49 @@ impl Store {
         rows.sort_by_key(|r| r.index);
         Ok(rows)
     }
+    pub fn recover(&self) -> Result<Vec<Row>> {
+        let mut recovered = Vec::new();
+        for file in fs::read_dir(self.dir.join("pending"))? {
+            let path = file?.path();
+            if path.extension().is_none_or(|v| v != "json") {
+                continue;
+            }
+            let pending: Pending = load(&path)?;
+            let done = self
+                .dir
+                .join("done")
+                .join(format!("{}.json", pending.row.index));
+            if done.is_file() {
+                fs::remove_file(path)?;
+            } else {
+                recovered.push(self.replay(&pending)?);
+            }
+        }
+        let prefix = format!(".plume-{}-", self.manifest.id);
+        for parent in std::iter::once(Path::new(""))
+            .chain(self.manifest.scan.directories.iter().map(PathBuf::as_path))
+        {
+            let folder = safe_dir(&self.manifest.output, parent, false)?;
+            for child in fs::read_dir(&folder)? {
+                let child = child?;
+                let name = child.file_name();
+                let Some(i) = name
+                    .to_str()
+                    .and_then(|v| v.strip_prefix(&prefix))
+                    .and_then(|v| v.parse::<usize>().ok())
+                else {
+                    continue;
+                };
+                if i < self.manifest.scan.files.len()
+                    && child.path() == self.stage(i)
+                    && child.file_type()?.is_dir()
+                {
+                    fs::remove_dir_all(child.path())?;
+                }
+            }
+        }
+        Ok(recovered)
+    }
     fn record(&self, row: &Row) -> Result<()> {
         save(
             &self.dir.join("done").join(format!("{}.json", row.index)),

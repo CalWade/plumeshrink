@@ -13,6 +13,7 @@ pub const RUN: u8 = 0;
 pub const PAUSE: u8 = 1;
 pub const DISK: u8 = 2;
 pub const CANCEL: u8 = 3;
+pub const EXIT: u8 = 4;
 #[derive(Default)]
 pub struct Control(AtomicU8);
 impl Control {
@@ -23,11 +24,7 @@ impl Control {
         self.0.store(value, Ordering::Release);
     }
     pub fn disk(&self) {
-        let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                (v != CANCEL).then_some(DISK)
-            });
+        self.0.fetch_max(DISK, Ordering::AcqRel);
     }
 }
 
@@ -100,7 +97,7 @@ fn capture(mut input: impl Read, cap: usize) -> io::Result<Vec<u8>> {
 
 impl Runner<'_> {
     pub fn check(&self) -> Result<()> {
-        if self.control.get() == CANCEL {
+        if self.control.get() >= CANCEL {
             bail!("cancelled")
         }
         if self.control.get() == DISK || fs2::available_space(self.volume)? < FLOOR {
