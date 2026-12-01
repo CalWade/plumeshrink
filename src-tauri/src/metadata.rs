@@ -119,6 +119,21 @@ fn contains(source: &Tags, target: &Tags) -> bool {
     })
 }
 
+pub fn has_content_credentials(runner: &Runner, source: &Path) -> Result<bool> {
+    // A C2PA manifest store has this JUMBF content-type UUID. Read every box,
+    // since ExifTool's default is to return only the last tag of the same name.
+    let types = runner.run(
+        runner
+            .tools
+            .command("exiftool")
+            .args(["-s3", "-a", "-n", "-JUMBF:JUMDType"])
+            .arg(source),
+    )?;
+    Ok(types
+        .split(|&byte| byte == b'\n')
+        .any(|line| line == b"6332706100110010800000aa00389b71"))
+}
+
 pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Result<()> {
     let mut source_tags = read(runner, source)?;
     if matches!(

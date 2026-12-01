@@ -170,6 +170,26 @@ mod tests {
                 );
             }
         }
+        // A minimal JUMBF manifest store with no CBOR title. An ordinary AVIF
+        // rewrite could pass a title-based check while discarding the manifest.
+        let bytes = std::fs::read(&src)?;
+        let description = b"\0\0\0\x1ejumdc2pa\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71\x03c2pa\0";
+        let mut photo = bytes[..2].to_vec();
+        photo.extend_from_slice(b"\xff\xeb\0\x30JP\0\x01\0\0\0\x01\0\0\0\x26jumb");
+        photo.extend_from_slice(description);
+        photo.extend_from_slice(&bytes[2..]);
+        std::fs::write(&src, &photo)?;
+        let work = tempfile::tempdir()?;
+        let options = Options {
+            mode: Mode::Everyday,
+            output: Output::Mirror,
+            speed: Speed::Compact,
+        };
+        assert!(matches!(
+            encode(&runner, entry, &src, work.path(), options)?,
+            Decision::Candidate(_, "credentialsJpeg")
+        ));
+        assert_eq!(std::fs::read(work.path().join("restored.jpg"))?, photo);
         Ok(())
     }
     #[test]

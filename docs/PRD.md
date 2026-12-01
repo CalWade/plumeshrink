@@ -115,6 +115,7 @@
 | 输入类型 | 探测特征 | 执行策略 | 输出 | 策略说明 |
 | --- | --- | --- | --- | --- |
 | 静态照片 | 无透明通道的 JPG、PNG、HEIC、TIFF、BMP | `avifenc -s 4 -q 60 -d 10` | `.avif` | 10-bit 色深保留渐变，预期体积约为原图的 10%～20%。 |
+| 带内容凭证的 JPEG | 含 C2PA 清单 | JPEG XL 可逆重打包 | `.jxl` | 还原原始 JPEG 并核对 SHA-256，使用还原后的 JPEG 核验凭证。实况照片配对优先保留原件。 |
 | 带透明通道图片 | 含 Alpha 的 PNG 或 WebP | `cjxl -d 1.0` | `.jxl` | 视觉无损，保留平滑的透明边缘，目标体积显著小于传统 PNG。 |
 | 动图 | GIF、APNG、动态 WebP | `avifenc` 序列或 `cwebp` | `.avif` 或 `.webp` | 保留动画，减少 GIF 256 色颗粒感，预期体积减小 80% 以上。 |
 | 常规视频（极限省空间） | H.264、ProRes、高码率 HEVC | FFmpeg + `libsvtav1`（`-crf 22 -preset 5 -pix_fmt yuv420p10le`）+ Opus 128k | 优先 `.mp4`，或 `.mkv` | CPU 10-bit 软编，以较小体积为目标，继承 HDR 色彩参数。 |

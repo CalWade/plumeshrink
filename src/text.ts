@@ -77,6 +77,10 @@ export const labels: Record<string, string> = {
     "已无损压缩并校验还原结果。",
     "Compressed losslessly and verified the decoded result.",
   ),
+  credentialsJpeg: t(
+    "已无损压缩。还原出的原始 JPEG 与原件逐字节一致，可用于核验内容凭证。",
+    "Compressed losslessly. The restored JPEG is byte-identical to the original and retains its Content Credentials.",
+  ),
   photo: t(
     "已压缩图片，并核对拍摄信息。",
     "Compressed the image and checked its metadata.",

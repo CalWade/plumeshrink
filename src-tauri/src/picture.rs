@@ -60,6 +60,36 @@ fn input_file(source: &Path, stage: &Path, kind: Kind) -> Result<PathBuf> {
     Ok(alias)
 }
 
+fn repack_jpeg(r: &Runner, source: &Path, stage: &Path, reason: &'static str) -> Result<Decision> {
+    let target = stage.join("encoded.jxl");
+    (r.progress)(FileProgress::Encoding { fraction: None });
+    r.run(r.tools.command("cjxl").arg(source).arg(&target).args([
+        "-d",
+        "0",
+        "--lossless_jpeg=1",
+        "--compress_boxes=0",
+        "--num_threads=1",
+    ]))
+    .context("quality")?;
+    (r.progress)(FileProgress::Checking);
+    // The reconstruction includes every original JPEG segment, even private
+    // metadata that ExifTool cannot expose on the JXL container itself.
+    let restored = stage.join("restored.jpg");
+    r.run(
+        r.tools
+            .command("djxl")
+            .arg(&target)
+            .arg(&restored)
+            .arg("--num_threads=1"),
+    )
+    .context("quality")?;
+    if digest(source)? != digest(&restored)? {
+        bail!("quality");
+    }
+    File::open(&target)?.sync_all()?;
+    Ok(Decision::Candidate(target, reason))
+}
+
 pub fn encode(
     r: &Runner,
     entry: &Entry,
@@ -90,6 +120,17 @@ pub fn encode(
     let animation = info.frames > 1 && matches!(entry.kind, Kind::Gif | Kind::Png | Kind::Webp);
     if info.frames > 1 && (!animation || archive) {
         return Ok(Keep("multiFrame"));
+    }
+    if entry.kind == Kind::Jpeg {
+        if archive {
+            return repack_jpeg(r, &alias, stage, "lossless");
+        }
+        if metadata::has_content_credentials(r, source).context("metadata")? {
+            if entry.live {
+                return Ok(Keep("livePhoto"));
+            }
+            return repack_jpeg(r, &alias, stage, "credentialsJpeg");
+        }
     }
     let jxl = archive || (!animation && info.alpha);
     let target = stage.join(if jxl { "encoded.jxl" } else { "encoded.avif" });
@@ -143,17 +184,12 @@ pub fn encode(
         };
         (r.progress)(FileProgress::Encoding { fraction: None });
         if jxl {
-            let mut cmd = r.tools.command("cjxl");
-            cmd.arg(input).arg(&target).args([
+            r.run(r.tools.command("cjxl").arg(input).arg(&target).args([
                 "-d",
                 if archive { "0" } else { "1.0" },
                 "--num_threads=1",
                 "--compress_boxes=0",
-            ]);
-            if archive && entry.kind == Kind::Jpeg {
-                cmd.arg("--lossless_jpeg=1");
-            }
-            r.run(&mut cmd)?;
+            ]))?;
         } else {
             r.run(
                 r.tools
@@ -166,19 +202,7 @@ pub fn encode(
     }
     (r.progress)(FileProgress::Checking);
     metadata::inherit(r, source, &target, entry.live).context("metadata")?;
-    if archive && entry.kind == Kind::Jpeg {
-        let original = stage.join("restored.jpg");
-        r.run(
-            r.tools
-                .command("djxl")
-                .arg(&target)
-                .arg(&original)
-                .arg("--num_threads=1"),
-        )?;
-        if digest(source)? != digest(&original)? {
-            bail!("quality");
-        }
-    } else if jxl {
+    if jxl {
         let decoded = stage.join("decoded.png");
         if !decoded.exists() {
             r.run(
