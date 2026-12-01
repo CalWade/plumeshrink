@@ -504,6 +504,25 @@ mod tests {
         }
     }
 
+    fn reopen(manager: Arc<Manager>, data: PathBuf, tools: Tools) -> Result<Arc<Manager>> {
+        drop(manager);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The worker can still hold the lock while it sends its final update.
+        loop {
+            match Manager::open(data.clone(), tools.clone(), || {}) {
+                Err(error)
+                    if Instant::now() < deadline
+                        && error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+
     #[test]
     fn disk_cutoff_and_exit_resume_only_unfinished_files() -> Result<()> {
         let base = tempfile::tempdir()?;
@@ -531,8 +550,7 @@ mod tests {
         manager.action("resume")?;
         assert!(manager.stop_for_exit());
         wait_for(&manager, &["interrupted"])?;
-        drop(manager);
-        let restored = Manager::open(data, tools, || {})?;
+        let restored = reopen(manager, data, tools)?;
         assert_eq!(restored.snapshot().phase, "interrupted");
         restored.action("resume")?;
         let done = wait_for(&restored, &["finished"])?;
@@ -573,8 +591,7 @@ mod tests {
         let csv = base.path().join("report.csv");
         manager.export(&csv, vec!["a".into(); 6], BTreeMap::new())?;
         assert!(fs::read_to_string(csv)?.contains("'=SUM"));
-        drop(manager);
-        let restored = Manager::open(data, tools, || {})?;
+        let restored = reopen(manager, data, tools)?;
         assert_eq!(restored.snapshot().phase, "finished");
         assert_eq!(restored.rows().len(), 31);
         Ok(())
