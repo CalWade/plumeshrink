@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{self, BufReader, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -307,6 +307,15 @@ impl Store {
     }
 
     fn replay(&self, p: &Pending) -> Result<Row> {
+        self.replay_with(p, native::trash)
+    }
+    fn finish_pending(&self, row: Row, stage: &Path) -> Result<Row> {
+        self.record(&row)?;
+        fs::remove_file(self.pending(row.index))?;
+        fs::remove_dir_all(stage)?;
+        Ok(row)
+    }
+    fn replay_with(&self, p: &Pending, trash: impl Fn(&Path) -> io::Result<()>) -> Result<Row> {
         let m = &self.manifest;
         let i = p.row.index;
         let entry = &m.scan.files[i];
@@ -319,11 +328,28 @@ impl Store {
             .join("ready")
             .join(entry.path.file_name().context("unsafePath")?);
         if Stamp::read(&dest).ok() != Some(p.candidate) {
-            ensure!(
-                Stamp::read(&ready)? == p.candidate && Stamp::read(&source)? == p.source,
-                "fileChanged"
-            );
-            native::publish(&ready, &dest, p.swap)?;
+            // Only abandon a candidate that is demonstrably still staged. After an exchange
+            // the same pathname holds the user's original and must survive an uncertain recovery.
+            ensure!(Stamp::read(&ready)? == p.candidate, "pendingTransaction");
+            let reason = if Stamp::read(&source).ok() != Some(p.source) {
+                Some("fileChanged")
+            } else {
+                match native::publish(&ready, &dest, p.swap) {
+                    Ok(()) => None,
+                    Err(e) if !p.swap && e.kind() == io::ErrorKind::AlreadyExists => {
+                        Some("nameConflict")
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            if let Some(reason) = reason {
+                let mut skipped = p.row.clone();
+                skipped.status = Status::Skipped;
+                skipped.reason = reason.into();
+                skipped.result = None;
+                skipped.after = skipped.before;
+                return self.finish_pending(skipped, &stage);
+            }
         }
         if p.row.status == Status::Compressed && m.options.output == Output::InPlace {
             let old = if p.swap { &ready } else { &source };
@@ -333,11 +359,8 @@ impl Store {
                 Err(e) => return Err(e.into()),
             };
             if old_exists {
-                let trash = Stamp::read(old).and_then(|s| {
-                    ensure!(s == p.source, "fileChanged");
-                    native::trash(old).map_err(Into::into)
-                });
-                if trash.is_err() {
+                ensure!(Stamp::read(old)? == p.source, "pendingTransaction");
+                if trash(old).is_err() {
                     // Restore the old name before allowing cleanup of the staging directory.
                     ensure!(Stamp::read(&dest)? == p.candidate, "fileChanged");
                     native::publish(&dest, &ready, p.swap)?;
@@ -346,17 +369,11 @@ impl Store {
                     kept.reason = "trashFailed".into();
                     kept.result = Some(entry.path.clone());
                     kept.after = kept.before;
-                    self.record(&kept)?;
-                    fs::remove_file(self.pending(i))?;
-                    fs::remove_dir_all(stage)?;
-                    return Ok(kept);
+                    return self.finish_pending(kept, &stage);
                 }
             }
         }
-        self.record(&p.row)?;
-        fs::remove_file(self.pending(i))?;
-        fs::remove_dir_all(stage)?;
-        Ok(p.row.clone())
+        self.finish_pending(p.row.clone(), &stage)
     }
     pub fn run_file(&self, i: usize, r: &Runner) -> Result<Row> {
         let m = &self.manifest;
@@ -401,12 +418,33 @@ impl Store {
         if path.try_exists()? {
             fs::remove_dir_all(&path)?;
         }
-        fs::create_dir(&path)?;
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
         let mut stage = Workspace {
             path,
             cleanup: true,
         };
-        let decision = match media::encode(r, e, &source, &stage.path, m.options) {
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&source)?;
+        let metadata = handle.metadata()?;
+        ensure!(Stamp::from(&metadata) == stamp, "fileChanged");
+        let flags = std::os::macos::fs::MetadataExt::st_flags(&metadata);
+        let writable = !metadata.permissions().readonly()
+            && flags & (libc::UF_IMMUTABLE | libc::SF_IMMUTABLE) == 0;
+        let locked = match fs2::FileExt::try_lock_shared(&handle) {
+            Ok(()) => false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+            // Some network volumes do not implement advisory locks.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        let encoded = if !writable || locked {
+            Ok(Decision::Skip("locked"))
+        } else {
+            media::encode(r, e, &source, &stage.path, m.options)
+        };
+        let decision = match encoded {
             Ok(v) => v,
             Err(error) => {
                 if r.control.get() >= DISK || is_no_space(&error) {
@@ -428,7 +466,8 @@ impl Store {
         let mut decision = decision;
         let mut dest = e.path.clone();
         if let Decision::Candidate(path, _) = &decision {
-            let inherit = native::metadata(&source, path);
+            let inherit = fs::set_permissions(path, metadata.permissions())
+                .and_then(|_| native::metadata(&source, path));
             if let Err(error) = inherit {
                 if error.raw_os_error() == Some(libc::ENOSPC) {
                     return Err(error.into());
@@ -580,6 +619,24 @@ mod tests {
         )?;
         fs::write(root.join("trips/a.avif"), "existing")?;
         fs::write(root.join("trips/raw.xmp"), "sidecar")?;
+        let locked = root.join("trips/locked.png");
+        fs::write(&locked, b"read-only original")?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444))?;
+        let tag = "com.apple.metadata:_kMDItemUserTags";
+        let value = b"<?xml version=\"1.0\"?><plist version=\"1.0\"><array><string>Plume</string></array></plist>";
+        let attribute = |file: &Path, bytes: Option<&[u8]>| -> Result<Vec<u8>> {
+            let mut xattr = std::process::Command::new("/usr/bin/xattr");
+            if let Some(bytes) = bytes {
+                xattr.args(["-w", tag, std::str::from_utf8(bytes)?]);
+            } else {
+                xattr.args(["-p", tag]);
+            }
+            let out = xattr.arg(file).output()?;
+            ensure!(out.status.success(), "xattr");
+            Ok(out.stdout)
+        };
+        attribute(&jpg, Some(value))?;
         let stamp = Stamp::read(&jpg)?;
         let base_data = base.path().join("appdata");
         let store = Store::create(
@@ -608,8 +665,141 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(rows.len(), 3);
+        let encoded = out.join("trips/a (1).avif");
+        assert_eq!(attribute(&jpg, None)?, attribute(&encoded, None)?);
+        assert_eq!(
+            fs::metadata(&jpg)?.created()?,
+            fs::metadata(&encoded)?.created()?
+        );
+        assert_eq!(
+            fs::metadata(&jpg)?.modified()?,
+            fs::metadata(&encoded)?.modified()?
+        );
+        assert_eq!(
+            fs::read(out.join("trips/locked.png"))?,
+            b"read-only original"
+        );
+        assert!(rows
+            .iter()
+            .any(|r| r.status == Status::Skipped && r.reason == "locked"));
+        assert_eq!(rows.len(), 4);
         assert!(fs::read_dir(store.dir.join("pending"))?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_publish_before_and_after_exchange_and_rolls_back_failed_trash() -> Result<()> {
+        for swap in [false, true] {
+            for published in [false, true] {
+                for trash_fails in [false, true] {
+                    let temp = tempfile::tempdir()?;
+                    let root = temp.path().join("photos");
+                    fs::create_dir(&root)?;
+                    let name = PathBuf::from("original.png");
+                    let src = root.join(&name);
+                    fs::write(&src, b"the original bytes")?;
+                    let store = Store::create(
+                        &temp.path().join("data"),
+                        Scan::read(&root)?,
+                        Options {
+                            mode: Mode::Archive,
+                            output: Output::InPlace,
+                            speed: Speed::Compact,
+                        },
+                    )?;
+                    let dest = if swap {
+                        name.clone()
+                    } else {
+                        name.with_extension("jxl")
+                    };
+                    let stage = store.stage(0);
+                    fs::create_dir_all(stage.join("ready"))?;
+                    let ready = stage.join("ready").join(&name);
+                    fs::write(&ready, b"new")?;
+                    let op = Pending {
+                        row: Row {
+                            index: 0,
+                            file: name.clone(),
+                            result: Some(dest.clone()),
+                            status: Status::Compressed,
+                            reason: "lossless".into(),
+                            before: 18,
+                            after: 3,
+                        },
+                        source: Stamp::read(&src)?,
+                        candidate: Stamp::read(&ready)?,
+                        swap,
+                    };
+                    save(&store.pending(0), &op)?;
+                    if published {
+                        native::publish(&ready, &root.join(&dest), swap)?;
+                    }
+                    let recovered = Store::active(&temp.path().join("data"))?.unwrap();
+                    let trash = temp.path().join("trash");
+                    let row = recovered.replay_with(&load(&store.pending(0))?, |path| {
+                        if trash_fails {
+                            Err(io::ErrorKind::PermissionDenied.into())
+                        } else {
+                            fs::rename(path, &trash)
+                        }
+                    })?;
+                    if trash_fails {
+                        assert_eq!(row.status, Status::Kept);
+                        assert_eq!(fs::read(&src)?, b"the original bytes");
+                        assert!(swap || !root.join(&dest).exists());
+                    } else {
+                        assert_eq!(row.status, Status::Compressed);
+                        assert_eq!(fs::read(root.join(&dest))?, b"new");
+                        assert_eq!(fs::read(trash)?, b"the original bytes");
+                        assert!(swap || !src.exists());
+                    }
+                    assert_eq!(recovered.rows()?.len(), 1);
+                    assert!(!stage.exists() && !store.pending(0).exists());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unrelated_new_destination_survives_pending_recovery() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("photos");
+        fs::create_dir(&source)?;
+        fs::write(source.join("pic.png"), b"original")?;
+        let store = Store::create(
+            &temp.path().join("data"),
+            Scan::read(&source)?,
+            Options {
+                mode: Mode::Archive,
+                speed: Speed::Compact,
+                output: Output::Mirror,
+            },
+        )?;
+        let stage = store.stage(0);
+        fs::create_dir_all(stage.join("ready"))?;
+        let ready = stage.join("ready/pic.png");
+        fs::write(&ready, b"new")?;
+        let op = Pending {
+            row: Row {
+                index: 0,
+                file: "pic.png".into(),
+                result: Some("pic.jxl".into()),
+                status: Status::Compressed,
+                reason: "lossless".into(),
+                before: 8,
+                after: 3,
+            },
+            source: Stamp::read(&source.join("pic.png"))?,
+            candidate: Stamp::read(&ready)?,
+            swap: false,
+        };
+        save(&store.pending(0), &op)?;
+        let external = store.manifest.output.join("pic.jxl");
+        fs::write(&external, b"created by someone else")?;
+        assert_eq!(store.recover()?[0].reason, "nameConflict");
+        assert_eq!(fs::read(external)?, b"created by someone else");
+        assert_eq!(fs::read(source.join("pic.png"))?, b"original");
         Ok(())
     }
 }

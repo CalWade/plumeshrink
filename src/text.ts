@@ -36,6 +36,8 @@ export const labels: Record<string, string> = {
   link: t("已跳过文件链接，避免处理目录外的内容。", "Skipped a link to avoid processing files outside the folder."),
   encodeFailed: t("此文件未能完成压缩。", "The encoder could not finish this file."),
   fileChanged: t("文件在扫描后发生变化，已跳过。", "The file changed after scanning."),
+  nameConflict: t("输出位置出现了同名文件，已保留该文件并跳过写入。", "A file appeared at the output path and was kept."),
+  locked: t("文件为只读或正被其他程序锁定，已跳过压缩。", "The file is read-only or locked by another application."),
   fileAccess: t("源文件或输出位置无法访问。", "The source or output location could not be accessed."),
   trashFailed: t("系统未能回收原件，已保留原文件。", "The original could not be moved to Trash and was kept."),
 };
