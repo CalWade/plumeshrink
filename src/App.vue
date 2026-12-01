@@ -61,6 +61,11 @@ const phaseName = computed(
       stopping: t("正在保存进度", "Saving progress"),
     })[job.value?.phase ?? ""] ?? t("正在准备", "Preparing"),
 );
+const filePhases = {
+  preparing: t("准备中", "Preparing"),
+  encoding: t("编码中", "Encoding"),
+  checking: t("校验和写入", "Verifying and saving"),
+};
 const dialog = ref<HTMLDialogElement>();
 watch(modal, async (v) => {
   await nextTick();
@@ -353,11 +358,25 @@ onUnmounted(() => {
             </p>
           </div>
         </section>
-        <div v-else class="file-list">
-          <div v-for="name in job.current" :key="name">
-            <ImageIcon :size="16" /><span>{{ name }}</span>
-          </div>
-        </div>
+        <ul v-else-if="job.current.length" class="file-list">
+          <li v-for="file in job.current" :key="file.path">
+            <div class="file-progress-head">
+              <ImageIcon :size="16" />
+              <span class="file-name" :title="file.path">{{ file.path }}</span>
+              <span class="file-phase">
+                {{ filePhases[file.phase] }}
+                <b v-if="file.fraction != null">
+                  {{ Math.floor(file.fraction * 100) }}%
+                </b>
+              </span>
+            </div>
+            <progress
+              :value="file.fraction ?? undefined"
+              max="1"
+              :aria-label="`${file.path} · ${filePhases[file.phase]}`"
+            ></progress>
+          </li>
+        </ul>
         <div class="progress-actions">
           <button
             class="secondary"

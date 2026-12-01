@@ -1,7 +1,7 @@
 use crate::{
     media::Decision,
     metadata,
-    model::{Mode, Options},
+    model::{FileProgress, Mode, Options},
     native,
     process::Runner,
     scan::{Entry, Kind},
@@ -121,6 +121,7 @@ pub fn encode(
             expected_delays.push(delay);
             cmd.arg("--duration").arg(delay.to_string()).arg(frame);
         }
+        (r.progress)(FileProgress::Encoding { fraction: None });
         r.run(cmd.arg(&target))?;
     } else {
         let input = if matches!(entry.kind, Kind::Jpeg | Kind::Png) {
@@ -140,6 +141,7 @@ pub fn encode(
             )?;
             png
         };
+        (r.progress)(FileProgress::Encoding { fraction: None });
         if jxl {
             let mut cmd = r.tools.command("cjxl");
             cmd.arg(input).arg(&target).args([
@@ -162,7 +164,7 @@ pub fn encode(
             )?;
         }
     }
-    (r.progress)(0.82);
+    (r.progress)(FileProgress::Checking);
     metadata::inherit(r, source, &target, entry.live).context("metadata")?;
     if archive && entry.kind == Kind::Jpeg {
         let original = stage.join("restored.jpg");

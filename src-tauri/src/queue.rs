@@ -1,5 +1,5 @@
 use crate::{
-    model::{Options, Output, Row, Status},
+    model::{FileProgress, Options, Output, Row, Status},
     native,
     process::{is_no_space, Control, Runner, Tools, CANCEL, DISK, EXIT, PAUSE, RUN},
     scan::{Kind, Preview, Scan, FLOOR},
@@ -40,16 +40,23 @@ pub struct Snapshot {
     pub processed: u64,
     pub saved: u64,
     pub fraction: f64,
-    pub current: Vec<PathBuf>,
+    pub current: Vec<CurrentFile>,
     pub elapsed_ms: u64,
     pub free: Option<u64>,
 }
+#[derive(Serialize)]
+pub struct CurrentFile {
+    path: PathBuf,
+    #[serde(flatten)]
+    progress: FileProgress,
+}
+
 struct Job {
     store: Arc<Store>,
     phase: String,
     error: Option<String>,
     rows: Vec<Row>,
-    active: BTreeMap<usize, f64>,
+    active: BTreeMap<usize, FileProgress>,
     bytes: u64,
     processed: u64,
     saved: u64,
@@ -97,7 +104,19 @@ impl Job {
         let weighted = self
             .active
             .iter()
-            .map(|(i, f)| m.scan.files[*i].size() as f64 * f)
+            .map(|(&index, progress)| {
+                let entry = &m.scan.files[index];
+                // Leave room in the overall bar for validation and publication.
+                let weight = match progress {
+                    FileProgress::Encoding {
+                        fraction: Some(fraction),
+                    } => fraction * 0.96,
+                    FileProgress::Checking if entry.kind == Kind::Video => 0.96,
+                    FileProgress::Checking => 0.82,
+                    _ => 0.0,
+                };
+                entry.size() as f64 * weight
+            })
             .sum::<f64>();
         Snapshot {
             free: if self.phase == "lowDisk" {
@@ -127,8 +146,11 @@ impl Job {
             },
             current: self
                 .active
-                .keys()
-                .map(|&i| m.scan.files[i].path.clone())
+                .iter()
+                .map(|(&i, &progress)| CurrentFile {
+                    path: m.scan.files[i].path.clone(),
+                    progress,
+                })
                 .collect(),
             elapsed_ms: self.ended.unwrap_or_else(now).saturating_sub(m.started),
         }
@@ -377,11 +399,22 @@ impl Manager {
             .as_mut()
             .unwrap()
             .active
-            .insert(index, 0.);
-        let progress = |fraction: f64| {
+            .insert(index, FileProgress::Preparing);
+        let progress = |mut next| {
             let mut s = self.state.lock().unwrap();
             if let Some(value) = s.job.as_mut().and_then(|j| j.active.get_mut(&index)) {
-                *value = value.max(fraction);
+                if let (
+                    FileProgress::Encoding {
+                        fraction: Some(previous),
+                    },
+                    FileProgress::Encoding {
+                        fraction: Some(fraction),
+                    },
+                ) = (*value, &mut next)
+                {
+                    *fraction = fraction.max(previous);
+                }
+                *value = next;
             }
         };
         let r = Runner {

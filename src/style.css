@@ -61,7 +61,7 @@ button:disabled {
 .search,
 .bottom-actions > span,
 .savings,
-.file-list > div {
+.file-progress-head {
   display: flex;
   align-items: center;
 }
@@ -441,10 +441,46 @@ progress::-webkit-progress-value {
   font-size: 13px;
   color: var(--muted);
 }
-.file-list > div {
+.file-list {
+  list-style: none;
+  padding: 0;
+}
+.file-list > li {
+  padding: 8px 0;
+}
+.file-progress-head {
   gap: 8px;
-  padding: 7px 0;
-  overflow-wrap: anywhere;
+}
+.file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-phase {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.file-phase b {
+  margin-left: 5px;
+  color: var(--green);
+  font-variant-numeric: tabular-nums;
+}
+.file-list progress {
+  display: block;
+  height: 5px;
+  margin: 6px 0 0;
+}
+.file-list progress:indeterminate::-webkit-progress-bar {
+  background: repeating-linear-gradient(115deg, #c5d8c7 0 9px, #e0e9df 9px 18px);
+  background-size: 40px 100%;
+  animation: file-progress 0.85s linear infinite;
+}
+@keyframes file-progress {
+  to {
+    background-position: 40px 0;
+  }
 }
 .file-list svg {
   flex-shrink: 0;

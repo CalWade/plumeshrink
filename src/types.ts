@@ -22,6 +22,10 @@ export type Row = {
   before: number;
   after: number;
 };
+export type CurrentFile = { path: string } & (
+  | { phase: "preparing" | "checking"; fraction?: never }
+  | { phase: "encoding"; fraction: number | null }
+);
 export type Snapshot = {
   phase: string;
   message?: string;
@@ -37,7 +41,7 @@ export type Snapshot = {
   processed: number;
   saved: number;
   fraction: number;
-  current: string[];
+  current: CurrentFile[];
   elapsedMs: number;
   free?: number;
 };

@@ -1,4 +1,4 @@
-use crate::scan::FLOOR;
+use crate::{model::FileProgress, scan::FLOOR};
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
     io::{self, BufRead, BufReader, Read},
@@ -86,7 +86,7 @@ pub struct Runner<'a> {
     pub tools: &'a Tools,
     pub control: &'a Control,
     pub volume: &'a Path,
-    pub progress: &'a (dyn Fn(f64) + Sync),
+    pub progress: &'a (dyn Fn(FileProgress) + Sync),
 }
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -141,13 +141,16 @@ impl Runner<'_> {
         let stderr = child.0.stderr.take().unwrap();
         thread::scope(|scope| -> Result<_> {
             let output = scope.spawn(move || -> io::Result<_> {
-                if let Some(seconds) = duration.filter(|n| *n > 0.0) {
+                if let Some(seconds) = duration.filter(|n| n.is_finite() && *n > 0.0) {
                     for line in BufReader::new(stdout).lines() {
                         if let Some(us) = line?
                             .strip_prefix("out_time_us=")
-                            .and_then(|v| v.parse::<f64>().ok())
+                            .and_then(|v| v.parse::<i64>().ok())
                         {
-                            (self.progress)((us / 1e6 / seconds).clamp(0.0, 0.96));
+                            let fraction = (us as f64 / 1e6 / seconds).clamp(0.0, 1.0);
+                            (self.progress)(FileProgress::Encoding {
+                                fraction: Some(fraction),
+                            });
                         }
                     }
                     Ok(Vec::new())

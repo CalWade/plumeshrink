@@ -1,7 +1,7 @@
 use crate::{
     media::Decision,
     metadata,
-    model::{Mode, Options, Speed},
+    model::{FileProgress, Mode, Options, Speed},
     process::Runner,
     scan::Entry,
 };
@@ -188,7 +188,7 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
         return Ok(Keep("cameraVideo"));
     }
     let duration = number(&input["format"]["duration"]);
-    if duration <= 0.0 {
+    if !duration.is_finite() || duration <= 0.0 {
         return Ok(Skip("damaged"));
     }
     let rate = number(&s["bit_rate"]);
@@ -302,7 +302,9 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
     if !archive {
         cmd.args(["-movflags", "+use_metadata_tags+faststart"]);
     }
-    cmd.args(["-progress", "pipe:1", "-nostats"]).arg(&target);
+    cmd.args(["-progress", "pipe:1", "-stats_period", "0.25", "-nostats"])
+        .arg(&target);
+    (r.progress)(FileProgress::Encoding { fraction: None });
     if let Err(error) = r.execute(&mut cmd, Some(duration)) {
         if !archive
             && o.speed == Speed::Fast
@@ -315,6 +317,7 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
         }
         return Err(error);
     }
+    (r.progress)(FileProgress::Checking);
     metadata::inherit(r, src, &target, false).context("metadata")?;
     let encoded = probe(r, &target)?;
     verify_streams(&input, &encoded)?;
@@ -357,6 +360,7 @@ mod codec_tests {
         process::{Control, Tools},
         scan::Scan,
     };
+    use std::sync::Mutex;
 
     #[test]
     fn prores_converts_to_ffv1_av1_and_hardware_hevc_without_losing_tracks() -> Result<()> {
@@ -364,11 +368,12 @@ mod codec_tests {
         let src = root.path().join("clip.mov");
         let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
         let control = Control::default();
+        let updates = Mutex::new(Vec::new());
         let r = Runner {
             tools: &tools,
             control: &control,
             volume: root.path(),
-            progress: &|_| {},
+            progress: &|progress| updates.lock().unwrap().push(progress),
         };
         r.run(
             tools
@@ -412,6 +417,7 @@ mod codec_tests {
             (Mode::Everyday, Speed::Compact, "av1"),
             (Mode::Everyday, Speed::Fast, "hevc"),
         ] {
+            updates.lock().unwrap().clear();
             let stage = tempfile::tempdir_in(root.path())?;
             let result = encode(
                 &r,
@@ -433,6 +439,15 @@ mod codec_tests {
             let Decision::Candidate(file, _) = result else {
                 bail!("expected encoded {codec}");
             };
+            let updates = updates.lock().unwrap();
+            assert!(matches!(
+                updates.first(),
+                Some(FileProgress::Encoding { fraction: None })
+            ));
+            assert!(updates.iter().any(|stage| matches!(stage,
+                FileProgress::Encoding { fraction: Some(fraction) } if *fraction > 0.0
+            )));
+            assert!(matches!(updates.last(), Some(FileProgress::Checking)));
             let info = probe(&r, &file)?;
             assert_eq!(info["streams"][0]["codec_name"], codec);
             assert_eq!(info["streams"][0]["color_transfer"], "arib-std-b67");

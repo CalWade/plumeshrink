@@ -44,6 +44,15 @@ pub struct Row {
     pub before: u64,
     pub after: u64,
 }
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "phase", rename_all = "camelCase")]
+pub enum FileProgress {
+    Preparing,
+    Encoding { fraction: Option<f64> },
+    Checking,
+}
+
 pub fn worthwhile(source: u64, result: u64) -> bool {
     result > 0 && u128::from(result) * 100 < u128::from(source) * 95
 }
