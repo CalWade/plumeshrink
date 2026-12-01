@@ -324,3 +324,82 @@ mod tests {
         assert!(!tight("hevc", 35_000_000., 1920., 1080., 60.));
     }
 }
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+    use crate::{
+        model::{Output, Speed},
+        process::{Control, Tools},
+        scan::Scan,
+    };
+
+    #[test]
+    fn prores_converts_to_ffv1_av1_and_hardware_hevc_without_losing_tracks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("clip.mov");
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
+        let control = Control::default();
+        let r = Runner {
+            tools: &tools,
+            control: &control,
+            volume: root.path(),
+            progress: &|_| {},
+        };
+        r.run(
+            tools
+                .command("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x192:rate=24",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000",
+                    "-t",
+                    "1",
+                    "-pix_fmt",
+                    "yuv422p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-c:a",
+                    "aac",
+                    "-metadata:s:a:0",
+                    "language=eng",
+                ])
+                .arg(&src),
+        )?;
+        let entry = &Scan::read(root.path())?.files[0];
+        for (mode, speed, codec) in [
+            (Mode::Archive, Speed::Compact, "ffv1"),
+            (Mode::Everyday, Speed::Compact, "av1"),
+            (Mode::Everyday, Speed::Fast, "hevc"),
+        ] {
+            let stage = tempfile::tempdir_in(root.path())?;
+            let result = encode(
+                &r,
+                entry,
+                &src,
+                stage.path(),
+                Options {
+                    mode,
+                    speed,
+                    output: Output::Mirror,
+                },
+            )
+            .with_context(|| format!("route {codec}"))?;
+            let Decision::Candidate(file, _) = result else {
+                bail!("expected encoded {codec}");
+            };
+            let info = probe(&r, &file)?;
+            assert_eq!(info["streams"][0]["codec_name"], codec);
+            assert_eq!(info["streams"][1]["tags"]["language"], "eng");
+        }
+        Ok(())
+    }
+}

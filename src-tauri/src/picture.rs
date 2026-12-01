@@ -137,6 +137,7 @@ pub fn encode(
                 "-d",
                 if archive { "0" } else { "1.0" },
                 "--num_threads=1",
+                "--compress_boxes=0",
             ]);
             if archive && entry.kind == Kind::Jpeg {
                 cmd.arg("--lossless_jpeg=1");

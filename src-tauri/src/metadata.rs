@@ -88,6 +88,12 @@ fn read(runner: &Runner, path: &Path) -> Result<Tags> {
         {
             continue;
         }
+        // QuickTime writes an all-zero date when the source has no timestamp.
+        if matches!(name, "CreateDate" | "ModifyDate")
+            && value.as_str().is_some_and(|d| d.starts_with("0000:00:00"))
+        {
+            continue;
+        }
         // XMP namespaces may define unrelated tags with the same short name.
         let key = if group.starts_with("XMP-") || group == "IPTC" {
             key

@@ -34,6 +34,10 @@ pub struct Tools {
 }
 impl Tools {
     pub fn locate(resources: &Path) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(bin) = std::env::var_os("PLUME_TEST_ENGINE_BIN") {
+            return Ok(Self { bin: bin.into() });
+        }
         let packaged = resources.join("engines/bin");
         if packaged.is_dir() {
             return Ok(Self { bin: packaged });
@@ -56,7 +60,9 @@ impl Tools {
         cmd
     }
     pub fn validate(&self) -> Result<()> {
-        for name in ["ffprobe", "ffmpeg", "avifenc", "cjxl", "djxl", "exiftool"] {
+        for name in [
+            "ffprobe", "ffmpeg", "avifenc", "avifdec", "cjxl", "djxl", "exiftool",
+        ] {
             if !self.bin.join(name).is_file() {
                 bail!("enginesMissing: {name}")
             }
