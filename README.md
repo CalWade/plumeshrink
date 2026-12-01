@@ -15,23 +15,25 @@
 ## 🎯 核心特性
 
 * **场景化二选一，告别参数焦虑**
-  * **原片保险箱（真无损）**：比特级 100% 原始画质保留，未来随时可还原，适合相机原片、截图原稿与后期调色素材。
-  * **日常省空间（视觉无损）**：采用 10-bit 色彩精度与现代编码（AVIF / JXL / AV1 / HEVC），肉眼观感与原片无异，体积缩小 60%~85%。
+  * **原片保险箱（真无损）**支持逐字节还原 JPEG，逐像素校验无损静态图，并逐帧校验无损视频画面。相机 RAW 保留原件。
+  * **日常省空间（视觉无损）**采用 AVIF / JXL / AV1 / HEVC，面向旅行照片和成品视频。预期节省 60%～85%，实际结果取决于素材，可在逐文件报告中查看。
 * **全格式智能路由引擎**：不依赖文件后缀名，自动探测真实编码与属性（透明通道、HDR、Live Photo 实况配对），为每种格式匹配最适配的无损/视觉无损方案，绝不对低码率视频重复压制。
 * **四步全量元数据零丢失**：完整继承拍摄时间、GPS 定位、作者/版权信息（EXIF / XMP / IPTC）、苹果实况关联 ID、macOS Finder 颜色标签（`xattr`）以及文件创建/修改时间戳。
 * **三重安全防呆兜底**：
   * **零破坏输出**：默认生成 `[原文件夹名]_已压缩` 镜像目录（高级选项支持原地替换并安全移入系统废纸篓）；
-  * **负优化熔断**：单文件体积节省不足 5% 时自动放弃压缩产物并保留原文件；
+  * **负优化熔断**：写入元数据后，单文件体积节省不超过 5% 时自动保留原文件；
   * **防爆盘保护**：磁盘剩余空间低于 3 GB 时自动安全暂停并清理临时文件，清理空间后支持断点续传。
-* **原生轻量体验**：基于 **Tauri v2 (Rust + TypeScript)** 构建，安装包体积极小，原生支持 macOS 拖拽交互与防休眠后台队列。
+* **本机处理**。可拖入整个文件夹。后台队列在处理时阻止系统自动休眠，完成后支持在 Finder 打开结果和导出 CSV 明细。
 
 ## 🛠 技术栈
 
-* **桌面外壳与调度核心**：Tauri v2 + Rust (`tokio` 异步并发调度、RAII 临时文件清理、Darwin `copyfile` 属性克隆)
-* **前端界面**：TypeScript + Vue 3 / React + Tailwind CSS
-* **内置媒体引擎（Sidecar）**：`ffmpeg` / `ffprobe` (`libsvtav1` & `videotoolbox`)、`libavif` (`avifenc`)、`libjxl` (`cjxl`)、`exiftool`
+* **桌面与调度**使用 Tauri v2 和 Rust。图片并行、视频独占队列，单文件以持久化记录恢复。通过 ImageIO 读取图像，使用 Darwin `copyfile` 克隆扩展属性，通过 macOS 废纸篓回收已替换的原件。
+* **界面**使用 Vue 3、TypeScript 和 Tailwind CSS。
+* **随应用打包的媒体引擎**包括 FFmpeg / FFprobe（SVT-AV1、VideoToolbox、FFV1）、libavif、libjxl 和 ExifTool。
 
 ## 🚀 本地开发
+
+目标系统为 macOS 13 及以上。开发机需要 Xcode Command Line Tools、Rust stable、Node.js 22.12 或更新的 LTS 版本，以及 pnpm 10。
 
 ```bash
 # 1. 克隆仓库
@@ -39,7 +41,7 @@ git clone https://github.com/CalWade/plumeshrink.git
 cd plumeshrink
 
 # 2. 安装前端依赖
-pnpm install
+pnpm install --frozen-lockfile
 
 # 3. 启动 Tauri v2 开发环境
 pnpm tauri dev
@@ -47,3 +49,16 @@ pnpm tauri dev
 # 4. 构建 macOS 发布包 (Plume.app / .dmg)
 pnpm tauri build
 ```
+
+开发模式优先使用本项目已构建的媒体引擎，也支持 Homebrew 安装的 `ffmpeg`、`libavif`、`jpeg-xl` 和 `exiftool`。发布构建需要 Python 3.12+、CMake、Ninja 和 pkg-config，构建 Intel 包还需要 NASM。第一次打包会下载并校验锁定的上游源码，之后复用本地构建缓存。安装 DMG 的用户无需另装这些工具。
+
+在 Apple Silicon 上可用以下命令构建 Intel 版本。
+
+```bash
+rustup target add x86_64-apple-darwin
+pnpm tauri build --target x86_64-apple-darwin
+```
+
+原生架构的产物位于 `src-tauri/target/release/bundle/`，指定目标的产物位于对应目标三元组的 `release/bundle/` 下。应用为 `macos/Plume.app`，磁盘映像为 `dmg/Plume-macOS-arm64.dmg` 或 `dmg/Plume-macOS-x86_64.dmg`。
+
+开发验收可运行 `pnpm build` 和 `cargo test --manifest-path src-tauri/Cargo.toml`。格式路由和保留原件的条件见[产品需求文档](docs/PRD.md)。

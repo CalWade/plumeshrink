@@ -8,5 +8,6 @@
 | macOS Bundle ID | `io.github.calwade.plumeshrink` | 从 `io.github.<GitHub 用户名>.plumeshrink` 展开，用户名取仓库所有者 `CalWade` 的小写。Tauri 使用 `identifier` 字段。 |
 | Homebrew Cask 名 | `plumeshrink` | Homebrew Cask 索引中的名称。 |
 | Apple Silicon 发行包 | `Plume-macOS-arm64.dmg` | 面向用户下载的磁盘映像，内含 `Plume.app`。 |
+| Intel 发行包 | `Plume-macOS-x86_64.dmg` | 面向 Intel Mac 的磁盘映像，内含同名的 `Plume.app`。 |
 
-产品功能、路由规则和兼容性目标见 [产品需求文档](PRD.md)。Intel 的发行包命名待定。
+产品功能、路由规则和兼容性目标见[产品需求文档](PRD.md)。
