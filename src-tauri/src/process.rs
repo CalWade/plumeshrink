@@ -1,0 +1,188 @@
+use crate::scan::FLOOR;
+use anyhow::{anyhow, bail, Context, Result};
+use std::{
+    io::{self, BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU8, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const RUN: u8 = 0;
+pub const PAUSE: u8 = 1;
+pub const DISK: u8 = 2;
+pub const CANCEL: u8 = 3;
+#[derive(Default)]
+pub struct Control(AtomicU8);
+impl Control {
+    pub fn get(&self) -> u8 {
+        self.0.load(Ordering::Acquire)
+    }
+    pub fn set(&self, value: u8) {
+        self.0.store(value, Ordering::Release);
+    }
+    pub fn disk(&self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                (v != CANCEL).then_some(DISK)
+            });
+    }
+}
+
+#[derive(Clone)]
+pub struct Tools {
+    bin: PathBuf,
+}
+impl Tools {
+    pub fn locate(resources: &Path) -> Result<Self> {
+        let packaged = resources.join("engines/bin");
+        if packaged.is_dir() {
+            return Ok(Self { bin: packaged });
+        }
+        if cfg!(debug_assertions) {
+            for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                if Path::new(dir).join("ffmpeg").is_file() {
+                    return Ok(Self { bin: dir.into() });
+                }
+            }
+        }
+        bail!("enginesMissing")
+    }
+    pub fn command(&self, name: &str) -> Command {
+        let mut cmd = Command::new(self.bin.join(name));
+        cmd.env("LC_ALL", "C").stdin(Stdio::null());
+        if name == "exiftool" {
+            cmd.args(["-config", ""]);
+        }
+        cmd
+    }
+    pub fn validate(&self) -> Result<()> {
+        for name in ["ffprobe", "ffmpeg", "avifenc", "cjxl", "djxl", "exiftool"] {
+            if !self.bin.join(name).is_file() {
+                bail!("enginesMissing: {name}")
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Runner<'a> {
+    pub tools: &'a Tools,
+    pub control: &'a Control,
+    pub volume: &'a Path,
+    pub progress: &'a (dyn Fn(f64) + Sync),
+}
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn capture(mut input: impl Read, cap: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len() < cap {
+            out.extend_from_slice(&chunk[..n.min(cap - out.len())]);
+        }
+    }
+}
+
+impl Runner<'_> {
+    pub fn check(&self) -> Result<()> {
+        if self.control.get() == CANCEL {
+            bail!("cancelled")
+        }
+        if self.control.get() == DISK || fs2::available_space(self.volume)? < FLOOR {
+            self.control.disk();
+            bail!("lowDisk")
+        }
+        Ok(())
+    }
+
+    pub fn run(&self, command: &mut Command) -> Result<Vec<u8>> {
+        self.execute(command, None)
+    }
+    pub fn execute(&self, command: &mut Command, duration: Option<f64>) -> Result<Vec<u8>> {
+        self.check()?;
+        let name = command.get_program().to_string_lossy().into_owned();
+        let mut child = ChildGuard(
+            command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .with_context(|| format!("engineUnavailable: {name}"))?,
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        let stderr = child.0.stderr.take().unwrap();
+        thread::scope(|scope| -> Result<_> {
+            let output = scope.spawn(move || -> io::Result<_> {
+                if let Some(seconds) = duration.filter(|n| *n > 0.0) {
+                    for line in BufReader::new(stdout).lines() {
+                        if let Some(us) = line?
+                            .strip_prefix("out_time_us=")
+                            .and_then(|v| v.parse::<f64>().ok())
+                        {
+                            (self.progress)((us / 1e6 / seconds).clamp(0.0, 0.96));
+                        }
+                    }
+                    Ok(Vec::new())
+                } else {
+                    capture(stdout, 32 * 1024 * 1024)
+                }
+            });
+            let errors = scope.spawn(move || capture(stderr, 256 * 1024));
+            let mut checked_at = Instant::now();
+            let status = loop {
+                if let Some(status) = child.0.try_wait()? {
+                    break status;
+                }
+                if self.control.get() >= DISK || checked_at.elapsed() >= Duration::from_millis(500)
+                {
+                    if let Err(error) = self.check() {
+                        let _ = child.0.kill();
+                        let _ = child.0.wait();
+                        return Err(error);
+                    }
+                    checked_at = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(25));
+            };
+            let errors = errors.join().map_err(|_| anyhow!("engineRead"))??;
+            let output = output.join().map_err(|_| anyhow!("engineRead"))??;
+            if !status.success() {
+                let detail = String::from_utf8_lossy(&errors);
+                if detail.to_ascii_lowercase().contains("no space left") {
+                    self.control.disk();
+                    bail!("lowDisk");
+                }
+                bail!(
+                    "{}: {}",
+                    Path::new(&name)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                    detail.trim()
+                );
+            }
+            Ok(output)
+        })
+    }
+}
+
+pub fn is_no_space(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|e| e.downcast_ref::<io::Error>())
+        .any(|e| e.raw_os_error() == Some(libc::ENOSPC))
+}

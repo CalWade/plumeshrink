@@ -1,4 +1,6 @@
+mod model;
 mod native;
+mod process;
 mod scan;
 
 fn main() {
