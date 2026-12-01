@@ -58,7 +58,7 @@ pub struct Image {
     pub height: u64,
     pub alpha: bool,
     pub depth: u64,
-    pub loops: u64,
+    pub repetitions: u64,
 }
 
 pub fn image(path: &Path) -> Option<Image> {
@@ -86,7 +86,7 @@ pub fn image(path: &Path) -> Option<Image> {
         height: values[2],
         alpha: values[3] != 0,
         depth: values[4],
-        loops: values[5],
+        repetitions: values[5],
     })
 }
 

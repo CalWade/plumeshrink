@@ -149,6 +149,8 @@ mod tests {
                     "testsrc=size=128x96:rate=5",
                     "-frames:v",
                     "3",
+                    "-loop",
+                    "2",
                 ])
                 .arg(&src),
         )?;
@@ -171,6 +173,83 @@ mod tests {
         let info =
             String::from_utf8(runner.run(tools.command("avifdec").arg("--info").arg(file))?)?;
         assert_eq!(info.matches("(200 timescales)] [128x96]").count(), 3);
+        assert!(info
+            .lines()
+            .any(|l| l.contains("Repeat Count") && l.ends_with(": 2")));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_checks_sixteen_bit_transparency_and_ordinary_tiff_and_bmp_pixels() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let inputs = temp.path().join("inputs");
+        std::fs::create_dir(&inputs)?;
+        let tools = Tools::locate(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .as_path(),
+        )?;
+        let control = Control::default();
+        let r = Runner {
+            tools: &tools,
+            control: &control,
+            volume: temp.path(),
+            progress: &|_| {},
+        };
+        let transparent = inputs.join("alpha.png");
+        let opaque = temp.path().join("source.png");
+        for (filter, file) in [
+            (
+                r"nullsrc=s=192x96,format=gbrap16le,geq=r=X*256:g=Y*512:b=(X+Y)*128:a=16384+X*128,format=rgba64be",
+                &transparent,
+            ),
+            ("testsrc=size=192x96,format=rgb24", &opaque),
+        ] {
+            r.run(
+                tools
+                    .command("ffmpeg")
+                    .args(["-v", "error", "-f", "lavfi", "-i", filter, "-frames:v", "1"])
+                    .arg(file),
+            )?;
+        }
+        let original = crate::native::image(&transparent).unwrap();
+        assert!(original.alpha && original.depth == 16);
+        for kind in ["tiff", "bmp"] {
+            r.run(
+                std::process::Command::new("/usr/bin/sips")
+                    .args(["-s", "format", kind])
+                    .arg(&opaque)
+                    .arg("--out")
+                    .arg(inputs.join(format!("image.{kind}"))),
+            )?;
+        }
+        for entry in Scan::read(&inputs)?.files {
+            let src = inputs.join(&entry.path);
+            for mode in if entry.kind == Kind::Png {
+                &[Mode::Archive, Mode::Everyday][..]
+            } else {
+                &[Mode::Archive][..]
+            } {
+                let stage = tempfile::tempdir_in(temp.path())?;
+                let result = encode(
+                    &r,
+                    &entry,
+                    &src,
+                    stage.path(),
+                    Options {
+                        mode: *mode,
+                        output: Output::Mirror,
+                        speed: Speed::Compact,
+                    },
+                )
+                .map_err(|err| anyhow::anyhow!("{} ({mode:?}): {err:#}", entry.path.display()))?;
+                assert!(
+                    matches!(result, Decision::Candidate(ref p, _) if p.extension().unwrap() == "jxl"),
+                    "{}",
+                    entry.path.display()
+                );
+            }
+        }
         Ok(())
     }
 }

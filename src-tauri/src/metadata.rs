@@ -23,6 +23,7 @@ const STRUCTURAL: &[&str] = &[
     "TileOffsets",
     "TileByteCounts",
     "PlanarConfiguration",
+    "FillOrder",
     "Predictor",
     "ExtraSamples",
     "SampleFormat",
@@ -60,6 +61,8 @@ fn read(runner: &Runner, path: &Path) -> Result<Tags> {
                 "-IPTC:all",
                 "-MakerNotes:all",
                 "-ICC_Profile",
+                "-ColorPrimaries",
+                "-TransferCharacteristics",
                 "-ContentIdentifier",
                 "-GPSCoordinates",
                 "-Artist",
@@ -117,7 +120,10 @@ fn contains(source: &Tags, target: &Tags) -> bool {
 }
 
 pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Result<()> {
-    let source_tags = read(runner, source)?;
+    let mut source_tags = read(runner, source)?;
+    // JPEG XL stores its original ICC inside the codestream, outside ExifTool's tag view.
+    let jxl_icc = target.extension().is_some_and(|s| s == "jxl")
+        && source_tags.remove("ICC_Profile").is_some();
     if live && !source_tags.contains_key("ContentIdentifier") {
         bail!("livePhoto")
     }
@@ -133,6 +139,30 @@ pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Res
         )?;
         if !contains(&source_tags, &read(runner, target)?) {
             bail!("metadata")
+        }
+    }
+    if jxl_icc {
+        let profile = target.with_file_name("original.icc");
+        let mut option = std::ffi::OsString::from("--orig_icc_out=");
+        option.push(&profile);
+        runner.run(
+            runner
+                .tools
+                .command("djxl")
+                .arg(target)
+                .arg(target.with_file_name("decoded.png"))
+                .arg(option)
+                .arg("--num_threads=1"),
+        )?;
+        let original = runner.run(
+            runner
+                .tools
+                .command("exiftool")
+                .args(["-b", "-ICC_Profile"])
+                .arg(source),
+        )?;
+        if original.is_empty() || std::fs::read(profile)? != original {
+            bail!("metadata");
         }
     }
     Ok(())

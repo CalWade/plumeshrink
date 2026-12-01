@@ -28,10 +28,15 @@ int plume_image(const char *path, char *type, size_t size, uint64_t *values) {
         values[3] = [props[(__bridge id)kCGImagePropertyHasAlpha] boolValue];
         values[4] = [props[(__bridge id)kCGImagePropertyDepth] unsignedLongLongValue];
         NSDictionary *global = CFBridgingRelease(CGImageSourceCopyProperties(source, NULL));
-        values[5] = 1;
+        values[5] = 0;
         for (NSString *container in @[@"{GIF}", @"{PNG}", @"{WebP}", @"{HEICS}"]) {
             NSNumber *loop = global[container][@"LoopCount"];
-            if (loop) { values[5] = loop.unsignedLongLongValue; break; }
+            if (loop) {
+                uint64_t count = loop.unsignedLongLongValue;
+                // ImageIO normalizes the container's loop field to total plays.
+                values[5] = count == 0 ? UINT64_MAX : count - 1;
+                break;
+            }
         }
         CFRelease(source);
         return values[0] > 0 && values[1] > 0 && values[2] > 0;

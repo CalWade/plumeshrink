@@ -94,13 +94,12 @@ pub fn encode(
     let jxl = archive || (!animation && info.alpha);
     let target = stage.join(if jxl { "encoded.jxl" } else { "encoded.avif" });
     let mut expected_delays = Vec::new();
+    let repetitions = match info.repetitions {
+        u64::MAX => "infinite".to_owned(),
+        count => count.to_string(),
+    };
     if animation {
         let mut cmd = r.tools.command("avifenc");
-        let repetitions = if info.loops == 0 {
-            "infinite".to_owned()
-        } else {
-            (info.loops - 1).to_string()
-        };
         cmd.args([
             "-j",
             "1",
@@ -129,6 +128,16 @@ pub fn encode(
         } else {
             let png = stage.join("input-pixels.png");
             reader.frame(0, &png)?;
+            // ImageIO can encode a standard color space as a PNG sRGB chunk and omit
+            // the source profile bytes. Feed the original ICC to the next encoder.
+            r.run(
+                r.tools
+                    .command("exiftool")
+                    .args(["-overwrite_original", "-TagsFromFile"])
+                    .arg(source)
+                    .arg("-ICC_Profile")
+                    .arg(&png),
+            )?;
             png
         };
         if jxl {
@@ -169,13 +178,15 @@ pub fn encode(
         }
     } else if jxl {
         let decoded = stage.join("decoded.png");
-        r.run(
-            r.tools
-                .command("djxl")
-                .arg(&target)
-                .arg(&decoded)
-                .arg("--num_threads=1"),
-        )?;
+        if !decoded.exists() {
+            r.run(
+                r.tools
+                    .command("djxl")
+                    .arg(&target)
+                    .arg(&decoded)
+                    .arg("--num_threads=1"),
+            )?;
+        }
         let out = native::image(&decoded).context("quality")?;
         if (out.width, out.height) != (info.width, info.height) || (info.alpha && !out.alpha) {
             bail!("quality");
@@ -205,18 +216,15 @@ pub fn encode(
                 .filter_map(|line| line.split("[duration ").nth(1))
                 .filter_map(|s| s.split('(').nth(1)?.split_whitespace().next()?.parse().ok())
                 .collect();
-            if deltas != expected_delays {
+            let repeat_count = timing.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == "* Repeat Count").then(|| value.trim())
+            });
+            // avifdec --info decodes the entire sequence in presentation order in one pass.
+            if deltas != expected_delays
+                || !repeat_count.is_some_and(|v| v.eq_ignore_ascii_case(&repetitions))
+            {
                 bail!("animation");
-            }
-            for index in 1..info.frames {
-                r.run(
-                    r.tools
-                        .command("avifdec")
-                        .arg("--index")
-                        .arg(index.to_string())
-                        .arg(&target)
-                        .arg(&decoded),
-                )?;
             }
         }
     }
