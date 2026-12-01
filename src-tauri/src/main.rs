@@ -1,7 +1,11 @@
+mod media;
+mod metadata;
 mod model;
 mod native;
+mod picture;
 mod process;
 mod scan;
+mod video;
 
 fn main() {
     tauri::Builder::default()

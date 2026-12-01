@@ -1,0 +1,133 @@
+use crate::process::Runner;
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+use std::{collections::BTreeMap, path::Path};
+
+type Tags = BTreeMap<String, Vec<Value>>;
+
+// ExifTool assigns these tags to the image's particular container and IFD layout.
+// They describe encoded samples and offsets; the decoded image is verified separately.
+const STRUCTURAL: &[&str] = &[
+    "ImageWidth",
+    "ImageHeight",
+    "ImageLength",
+    "BitsPerSample",
+    "Compression",
+    "PhotometricInterpretation",
+    "SamplesPerPixel",
+    "RowsPerStrip",
+    "StripOffsets",
+    "StripByteCounts",
+    "TileWidth",
+    "TileLength",
+    "TileOffsets",
+    "TileByteCounts",
+    "PlanarConfiguration",
+    "Predictor",
+    "ExtraSamples",
+    "SampleFormat",
+    "YCbCrSubSampling",
+    "YCbCrPositioning",
+    "ThumbnailOffset",
+    "ThumbnailLength",
+    "ExifOffset",
+    "GPSInfo",
+    "InteropOffset",
+    "ComponentsConfiguration",
+    "ExifImageWidth",
+    "ExifImageHeight",
+    "ImageDataSize",
+    "Padding",
+    "ByteOrder",
+    "JpgFromRawStart",
+    "PreviewImageStart",
+];
+
+fn read(runner: &Runner, path: &Path) -> Result<Tags> {
+    let data = runner.run(
+        runner
+            .tools
+            .command("exiftool")
+            .args([
+                "-j",
+                "-G1",
+                "-n",
+                "-a",
+                "-struct",
+                "-b",
+                "-EXIF:all",
+                "-XMP:all",
+                "-IPTC:all",
+                "-MakerNotes:all",
+                "-ICC_Profile",
+                "-ContentIdentifier",
+                "-GPSCoordinates",
+                "-Artist",
+                "-Author",
+                "-Copyright",
+                "-Title",
+                "-Description",
+                "-Keywords",
+                "-CreationDate",
+                "-CreateDate",
+                "-ModifyDate",
+                "-Make",
+                "-Model",
+                "-LocationInformation",
+            ])
+            .arg(path),
+    )?;
+    let json: Vec<BTreeMap<String, Value>> = serde_json::from_slice(&data)?;
+    let mut tags = Tags::new();
+    for (key, value) in json.into_iter().next().context("metadata")? {
+        let Some((group, name)) = key.split_once(':') else {
+            continue;
+        };
+        if matches!(group, "System" | "File" | "Composite" | "ExifTool")
+            || STRUCTURAL.contains(&name)
+        {
+            continue;
+        }
+        // XMP namespaces may define unrelated tags with the same short name.
+        let key = if group.starts_with("XMP-") || group == "IPTC" {
+            key
+        } else {
+            name.to_owned()
+        };
+        let values = tags.entry(key).or_default();
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    Ok(tags)
+}
+
+fn contains(source: &Tags, target: &Tags) -> bool {
+    source.iter().all(|(key, values)| {
+        target
+            .get(key)
+            .is_some_and(|found| values.iter().all(|v| found.contains(v)))
+    })
+}
+
+pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Result<()> {
+    let source_tags = read(runner, source)?;
+    if live && !source_tags.contains_key("ContentIdentifier") {
+        bail!("livePhoto")
+    }
+    if !source_tags.is_empty() && !contains(&source_tags, &read(runner, target)?) {
+        runner.run(
+            runner
+                .tools
+                .command("exiftool")
+                .args(["-overwrite_original", "-TagsFromFile"])
+                .arg(source)
+                .args(["-all:all", "-icc_profile"])
+                .arg(target),
+        )?;
+        if !contains(&source_tags, &read(runner, target)?) {
+            bail!("metadata")
+        }
+    }
+    Ok(())
+}

@@ -13,6 +13,15 @@ extern "C" {
     fn plume_awake() -> u32;
     fn plume_release(id: u32);
     fn plume_image_workers() -> i32;
+    fn plume_open_image(path: *const i8) -> *mut libc::c_void;
+    fn plume_close_image(source: *mut libc::c_void);
+    fn plume_auxiliary(source: *mut libc::c_void) -> i32;
+    fn plume_png_frame(
+        source: *mut libc::c_void,
+        index: usize,
+        dst: *const i8,
+        duration: *mut u32,
+    ) -> i32;
 }
 
 fn path_arg(path: &Path) -> io::Result<CString> {
@@ -49,12 +58,13 @@ pub struct Image {
     pub height: u64,
     pub alpha: bool,
     pub depth: u64,
+    pub loops: u64,
 }
 
 pub fn image(path: &Path) -> Option<Image> {
     let path = path_arg(path).ok()?;
     let mut kind = [0i8; 160];
-    let mut values = [0u64; 5];
+    let mut values = [0u64; 6];
     if unsafe {
         plume_image(
             path.as_ptr(),
@@ -76,7 +86,37 @@ pub fn image(path: &Path) -> Option<Image> {
         height: values[2],
         alpha: values[3] != 0,
         depth: values[4],
+        loops: values[5],
     })
+}
+
+pub struct ImageSource(std::ptr::NonNull<libc::c_void>);
+impl ImageSource {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        std::ptr::NonNull::new(unsafe { plume_open_image(path_arg(path)?.as_ptr()) })
+            .map(Self)
+            .ok_or_else(|| io::Error::other("imageDecode"))
+    }
+    pub fn auxiliary(&self) -> bool {
+        unsafe { plume_auxiliary(self.0.as_ptr()) != 0 }
+    }
+    pub fn frame(&self, index: usize, dest: &Path) -> io::Result<u32> {
+        let mut duration = 100;
+        checked(unsafe {
+            plume_png_frame(
+                self.0.as_ptr(),
+                index,
+                path_arg(dest)?.as_ptr(),
+                &mut duration,
+            )
+        })?;
+        Ok(duration)
+    }
+}
+impl Drop for ImageSource {
+    fn drop(&mut self) {
+        unsafe { plume_close_image(self.0.as_ptr()) }
+    }
 }
 
 pub struct Awake(u32);

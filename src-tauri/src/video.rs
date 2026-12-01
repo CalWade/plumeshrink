@@ -1,0 +1,326 @@
+use crate::{
+    media::Decision,
+    metadata,
+    model::{Mode, Options, Speed},
+    process::Runner,
+    scan::Entry,
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value;
+use std::path::Path;
+
+fn probe(r: &Runner, path: &Path) -> Result<Value> {
+    let data = r.run(
+        r.tools
+            .command("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_format",
+                "-show_chapters",
+                "-of",
+                "json",
+            ])
+            .arg(path),
+    )?;
+    Ok(serde_json::from_slice(&data)?)
+}
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+fn number(v: &Value) -> f64 {
+    v.as_f64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .unwrap_or_default()
+}
+fn fps(s: &Value) -> f64 {
+    let rate = field(s, "avg_frame_rate")
+        .split_once('/')
+        .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?));
+    rate.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(30.0)
+}
+fn tight(codec: &str, rate: f64, width: f64, height: f64, fps: f64) -> bool {
+    codec == "av1" || (rate > 0.0 && rate <= (width * height * fps * 0.045).max(200_000.0))
+}
+fn hash_video(r: &Runner, path: &Path, pix: &str) -> Result<Vec<u8>> {
+    r.run(
+        r.tools
+            .command("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-xerror", "-noautorotate", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "rawvideo",
+                "-pix_fmt",
+                pix,
+                "-f",
+                "hash",
+                "-hash",
+                "sha256",
+                "-",
+            ]),
+    )
+}
+fn hdr_data(r: &Runner, path: &Path) -> Result<Vec<Value>> {
+    let data = r.run(
+        r.tools
+            .command("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-read_intervals",
+                "%+#24",
+                "-show_frames",
+                "-show_entries",
+                "frame=side_data_list",
+                "-of",
+                "json",
+            ])
+            .arg(path),
+    )?;
+    let frames: Value = serde_json::from_slice(&data)?;
+    let mut found = Vec::new();
+    for frame in frames["frames"].as_array().into_iter().flatten() {
+        for item in frame["side_data_list"].as_array().into_iter().flatten() {
+            let kind = field(item, "side_data_type").to_ascii_lowercase();
+            if [
+                "mastering display",
+                "content light",
+                "dovi",
+                "dolby",
+                "hdr dynamic",
+            ]
+            .iter()
+            .any(|k| kind.contains(k))
+                && !found.contains(item)
+            {
+                found.push(item.clone());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn verify_streams(src: &Value, dst: &Value) -> Result<()> {
+    let a = src["streams"].as_array().context("quality")?;
+    let b = dst["streams"].as_array().context("quality")?;
+    ensure!(a.len() == b.len(), "quality");
+    for (input, out) in a.iter().zip(b) {
+        for key in [
+            "codec_type",
+            "width",
+            "height",
+            "channels",
+            "channel_layout",
+            "color_transfer",
+            "color_primaries",
+            "color_space",
+            "color_range",
+            "sample_aspect_ratio",
+            "field_order",
+        ] {
+            if !input[key].is_null() && input[key] != "unknown" {
+                ensure!(input[key] == out[key], "quality");
+            }
+        }
+        if field(input, "codec_type") == "video"
+            && !input["nb_frames"].is_null()
+            && !out["nb_frames"].is_null()
+        {
+            ensure!(input["nb_frames"] == out["nb_frames"], "quality");
+        }
+        if let Some(lang) = input["tags"]["language"].as_str() {
+            if lang != "und" {
+                ensure!(out["tags"]["language"] == lang, "metadata");
+            }
+        }
+        for side in input["side_data_list"].as_array().into_iter().flatten() {
+            if side.get("rotation").is_some() || field(side, "side_data_type").contains("DOVI") {
+                ensure!(
+                    out["side_data_list"]
+                        .as_array()
+                        .is_some_and(|v| v.contains(side)),
+                    "metadata"
+                );
+            }
+        }
+    }
+    let duration = number(&src["format"]["duration"]);
+    ensure!(
+        (duration - number(&dst["format"]["duration"])).abs() <= 0.12,
+        "quality"
+    );
+    let chapters = |v: &Value| v["chapters"].as_array().map(Vec::len).unwrap_or(0);
+    ensure!(chapters(src) == chapters(dst), "metadata");
+    Ok(())
+}
+
+pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -> Result<Decision> {
+    use Decision::*;
+    if entry.live {
+        return Ok(Keep("livePhoto"));
+    }
+    let input = probe(r, src).context("damaged")?;
+    let streams = input["streams"].as_array().context("damaged")?;
+    let mut images = streams.iter().filter(|s| field(s, "codec_type") == "video");
+    let Some(s) = images.next() else {
+        return Ok(Skip("nonMedia"));
+    };
+    if images.any(|v| v["disposition"]["attached_pic"] != 1)
+        || s["disposition"]["attached_pic"] == 1
+    {
+        return Ok(Keep("multiTrack"));
+    }
+    let codec = field(s, "codec_name");
+    let archive = o.mode == Mode::Archive;
+    let intermediate = matches!(
+        codec,
+        "prores" | "dnxhd" | "rawvideo" | "huffyuv" | "utvideo" | "qtrle" | "ffvhuff"
+    );
+    if archive && !intermediate {
+        return Ok(Keep("cameraVideo"));
+    }
+    let duration = number(&input["format"]["duration"]);
+    if duration <= 0.0 {
+        return Ok(Skip("damaged"));
+    }
+    let rate = number(&s["bit_rate"]);
+    let rate = if rate > 0.0 {
+        rate
+    } else {
+        number(&input["format"]["bit_rate"])
+    };
+    if !archive
+        && tight(
+            codec,
+            rate,
+            number(&s["width"]),
+            number(&s["height"]),
+            fps(s),
+        )
+    {
+        return Ok(Keep("lowRate"));
+    }
+    let pix = field(s, "pix_fmt");
+    if !archive && (pix.starts_with("yuva") || pix.starts_with("gbrap") || pix.ends_with("gba")) {
+        return Ok(Keep("alphaVideo"));
+    }
+    let hdr = hdr_data(r, src)?;
+    if hdr.iter().any(|d| {
+        let k = field(d, "side_data_type").to_lowercase();
+        k.contains("dovi") || k.contains("dolby") || k.contains("hdr dynamic")
+    }) || s["side_data_list"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|d| field(d, "side_data_type").contains("DOVI"))
+    }) {
+        return Ok(Keep("hdr"));
+    }
+    let target = stage.join(if archive {
+        "encoded.mkv"
+    } else {
+        "encoded.mp4"
+    });
+    let mut cmd = r.tools.command("ffmpeg");
+    cmd.args(["-nostdin", "-v", "error", "-xerror", "-noautorotate", "-i"])
+        .arg(src)
+        .args([
+            "-map",
+            "0",
+            "-map_metadata",
+            "0",
+            "-map_chapters",
+            "0",
+            "-c",
+            "copy",
+            "-fps_mode:v:0",
+            "passthrough",
+        ]);
+    if archive {
+        cmd.args(["-c:v:0", "ffv1", "-level:v:0", "3", "-pix_fmt:v:0", pix]);
+    } else if o.speed == Speed::Fast {
+        cmd.args([
+            "-c:v:0",
+            "hevc_videotoolbox",
+            "-allow_sw",
+            "0",
+            "-profile:v:0",
+            "main10",
+            "-pix_fmt:v:0",
+            "p010le",
+            "-q:v:0",
+            "65",
+            "-tag:v:0",
+            "hvc1",
+        ]);
+    } else {
+        cmd.args([
+            "-c:v:0",
+            "libsvtav1",
+            "-crf:v:0",
+            "22",
+            "-preset:v:0",
+            "5",
+            "-pix_fmt:v:0",
+            "yuv420p10le",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "128k",
+        ]);
+    }
+    for (key, option) in [
+        ("color_primaries", "-color_primaries:v:0"),
+        ("color_transfer", "-color_trc:v:0"),
+        ("color_space", "-colorspace:v:0"),
+        ("color_range", "-color_range:v:0"),
+    ] {
+        let value = field(s, key);
+        if !value.is_empty() && value != "unknown" {
+            cmd.args([option, value]);
+        }
+    }
+    if !archive {
+        cmd.args(["-movflags", "+use_metadata_tags+faststart"]);
+    }
+    cmd.args(["-progress", "pipe:1", "-nostats"]).arg(&target);
+    r.execute(&mut cmd, Some(duration))?;
+    metadata::inherit(r, src, &target, false).context("metadata")?;
+    let encoded = probe(r, &target)?;
+    verify_streams(&input, &encoded)?;
+    if !hdr.is_empty() {
+        let encoded_hdr = hdr_data(r, &target)?;
+        ensure!(hdr.iter().all(|d| encoded_hdr.contains(d)), "hdr");
+    }
+    if archive && hash_video(r, src, pix)? != hash_video(r, &target, pix)? {
+        bail!("quality");
+    }
+    r.run(
+        r.tools
+            .command("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(&target)
+            .args(["-map", "0:v?", "-map", "0:a?", "-f", "null", "-"]),
+    )?;
+    Ok(Candidate(
+        target,
+        if archive { "lossless" } else { "video" },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn protects_low_bitrate_at_the_source_resolution() {
+        assert!(tight("av1", 20_000_000., 1920., 1080., 30.));
+        assert!(tight("h264", 750_000., 1920., 1080., 30.));
+        assert!(!tight("hevc", 35_000_000., 1920., 1080., 60.));
+    }
+}

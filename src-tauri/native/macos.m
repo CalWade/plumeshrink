@@ -27,8 +27,51 @@ int plume_image(const char *path, char *type, size_t size, uint64_t *values) {
         values[2] = [props[(__bridge id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
         values[3] = [props[(__bridge id)kCGImagePropertyHasAlpha] boolValue];
         values[4] = [props[(__bridge id)kCGImagePropertyDepth] unsignedLongLongValue];
+        NSDictionary *global = CFBridgingRelease(CGImageSourceCopyProperties(source, NULL));
+        values[5] = 1;
+        for (NSString *container in @[@"{GIF}", @"{PNG}", @"{WebP}", @"{HEICS}"]) {
+            NSNumber *loop = global[container][@"LoopCount"];
+            if (loop) { values[5] = loop.unsignedLongLongValue; break; }
+        }
         CFRelease(source);
         return values[0] > 0 && values[1] > 0 && values[2] > 0;
+    }
+}
+
+void *plume_open_image(const char *path) {
+    @autoreleasepool { return CGImageSourceCreateWithURL((__bridge CFURLRef)file_url(path), NULL); }
+}
+void plume_close_image(void *source) { CFRelease(source); }
+
+int plume_auxiliary(void *source) {
+    const CFStringRef types[] = { kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeDepth,
+        kCGImageAuxiliaryDataTypeDisparity, kCGImageAuxiliaryDataTypePortraitEffectsMatte };
+    for (unsigned i = 0; i < sizeof(types)/sizeof(types[0]); i++) {
+        CFDictionaryRef info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, types[i]);
+        if (info) { CFRelease(info); return 1; }
+    }
+    return 0;
+}
+int plume_png_frame(void *source, size_t index, const char *output, uint32_t *duration) {
+    @autoreleasepool {
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
+        for (NSString *container in @[@"{GIF}", @"{PNG}", @"{WebP}", @"{HEICS}"]) {
+            NSDictionary *frame = props[container];
+            NSNumber *delay = frame[@"UnclampedDelayTime"] ?: frame[@"DelayTime"];
+            if (delay) { *duration = MAX(1, (uint32_t)llround(1000 * delay.doubleValue)); break; }
+        }
+        CGImageRef image = CGImageSourceCreateImageAtIndex(source, index, NULL);
+        if (!image) return EINVAL;
+        CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)file_url(output),
+            CFSTR("public.png"), 1, NULL);
+        BOOL ok = NO;
+        if (dest) {
+            CGImageDestinationAddImage(dest, image, NULL);
+            ok = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+        }
+        CGImageRelease(image);
+        return ok ? 0 : (errno ?: EIO);
     }
 }
 
