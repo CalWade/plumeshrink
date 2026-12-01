@@ -1,0 +1,572 @@
+use crate::{
+    media::{self, Decision},
+    model::{worthwhile, Options, Output, Row, Status},
+    native,
+    process::{is_no_space, Runner, DISK},
+    scan::{path_key, Entry, Kind, Scan, Stamp},
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, BufReader, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let parent = path.parent().context("checkpoint")?;
+    let mut f = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut f, value)?;
+    f.as_file().sync_all()?;
+    f.persist(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+fn load<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+}
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Manifest {
+    pub id: String,
+    pub scan: Scan,
+    pub output: PathBuf,
+    pub options: Options,
+    pub started: u64,
+    source_id: (u64, u64),
+    output_id: (u64, u64),
+}
+fn directory_id(path: &Path) -> Result<(u64, u64)> {
+    let m = fs::symlink_metadata(path)?;
+    ensure!(m.is_dir(), "folderChanged");
+    Ok((m.dev(), m.ino()))
+}
+fn mirror(root: &Path) -> Result<PathBuf> {
+    let parent = root.parent().context("folderAccess")?;
+    let name = root.file_name().context("folderAccess")?.to_string_lossy();
+    for n in 1.. {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!(" ({n})")
+        };
+        let dest = parent.join(format!("{name}_已压缩{suffix}"));
+        match fs::create_dir(&dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+
+pub struct Store {
+    pub manifest: Manifest,
+    pub dir: PathBuf,
+    originals: HashSet<String>,
+    publish_lock: Mutex<()>,
+}
+
+pub fn safe_dir(root: &Path, relative: &Path, create: bool) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            bail!("unsafePath")
+        };
+        path.push(part);
+        if create {
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        ensure!(fs::symlink_metadata(&path)?.is_dir(), "folderChanged");
+    }
+    Ok(path)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    row: Row,
+    source: Stamp,
+    candidate: Stamp,
+    swap: bool,
+}
+struct Workspace {
+    path: PathBuf,
+    cleanup: bool,
+}
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+impl Store {
+    fn from_manifest(manifest: Manifest, dir: PathBuf) -> Self {
+        let originals = manifest
+            .scan
+            .files
+            .iter()
+            .map(|e| path_key(&e.path))
+            .chain(manifest.scan.directories.iter().map(|p| path_key(p)))
+            .collect();
+        Self {
+            manifest,
+            dir,
+            originals,
+            publish_lock: Mutex::new(()),
+        }
+    }
+    pub fn create(data: &Path, scan: Scan, options: Options) -> Result<Self> {
+        let id = Uuid::new_v4().to_string();
+        let dir = data.join(&id);
+        fs::create_dir_all(dir.join("done"))?;
+        fs::create_dir(dir.join("pending"))?;
+        let output = match options.output {
+            Output::Mirror => mirror(&scan.root)?,
+            Output::InPlace => scan.root.clone(),
+        };
+        let m = Manifest {
+            id: id.clone(),
+            source_id: directory_id(&scan.root)?,
+            output_id: directory_id(&output)?,
+            scan,
+            output,
+            options,
+            started: now(),
+        };
+        save(&dir.join("manifest.json"), &m)?;
+        // Install the active pointer last. A failed initialization cannot discard another resumable queue.
+        let prior = load::<String>(&data.join("active.json")).ok();
+        save(&data.join("active.json"), &id)?;
+        if let Some(prior) = prior.filter(|p| Uuid::parse_str(p).is_ok() && p != &id) {
+            let previous = data.join(prior);
+            if previous.join("finished.json").is_file() {
+                let _ = fs::remove_dir_all(previous);
+            }
+        }
+        Ok(Self::from_manifest(m, dir))
+    }
+    pub fn active(data: &Path) -> Result<Option<Self>> {
+        let pointer = data.join("active.json");
+        if !pointer.try_exists()? {
+            return Ok(None);
+        }
+        let id: String = load(&pointer)?;
+        Uuid::parse_str(&id)?;
+        let dir = data.join(&id);
+        let m: Manifest = load(&dir.join("manifest.json"))?;
+        ensure!(id == m.id, "checkpoint");
+        Ok(Some(Self::from_manifest(m, dir)))
+    }
+    pub fn check_roots(&self) -> Result<()> {
+        ensure!(
+            directory_id(&self.manifest.scan.root)? == self.manifest.source_id
+                && directory_id(&self.manifest.output)? == self.manifest.output_id,
+            "folderChanged"
+        );
+        Ok(())
+    }
+    pub fn directories(&self) -> Result<()> {
+        self.check_roots()?;
+        if self.manifest.options.output == Output::Mirror {
+            for path in &self.manifest.scan.directories {
+                safe_dir(&self.manifest.output, path, true)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn rows(&self) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        for file in fs::read_dir(self.dir.join("done"))? {
+            let path = file?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                rows.push(load::<Row>(&path)?);
+            }
+        }
+        rows.sort_by_key(|r| r.index);
+        Ok(rows)
+    }
+    fn record(&self, row: &Row) -> Result<()> {
+        save(
+            &self.dir.join("done").join(format!("{}.json", row.index)),
+            row,
+        )
+    }
+    fn pending(&self, index: usize) -> PathBuf {
+        self.dir.join("pending").join(format!("{index}.json"))
+    }
+    fn stage(&self, index: usize) -> PathBuf {
+        let parent = self.manifest.scan.files[index]
+            .path
+            .parent()
+            .unwrap_or(Path::new(""));
+        self.manifest
+            .output
+            .join(parent)
+            .join(format!(".plume-{}-{index}", self.manifest.id))
+    }
+    fn paths(&self, entry: &Entry) -> Result<()> {
+        self.check_roots()?;
+        let p = entry.path.parent().context("unsafePath")?;
+        safe_dir(&self.manifest.scan.root, p, false)?;
+        safe_dir(
+            &self.manifest.output,
+            p,
+            self.manifest.options.output == Output::Mirror,
+        )?;
+        Ok(())
+    }
+    fn destination(&self, entry: &Entry, extension: &str) -> Result<PathBuf> {
+        let original = &entry.path;
+        if original
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+        {
+            return Ok(original.clone());
+        }
+        let base = original.with_extension(extension);
+        let stem = original
+            .file_stem()
+            .context("unsafePath")?
+            .to_string_lossy();
+        for n in 0.. {
+            let candidate = if n == 0 {
+                base.clone()
+            } else {
+                base.with_file_name(format!("{stem} ({n}).{extension}"))
+            };
+            if !self.originals.contains(&path_key(&candidate))
+                && matches!(fs::symlink_metadata(self.manifest.output.join(&candidate)),Err(e) if e.kind()==io::ErrorKind::NotFound)
+            {
+                return Ok(candidate);
+            }
+            if entry.live {
+                bail!("livePhoto");
+            }
+        }
+        unreachable!()
+    }
+
+    fn replay(&self, p: &Pending) -> Result<Row> {
+        let m = &self.manifest;
+        let i = p.row.index;
+        let entry = &m.scan.files[i];
+        self.paths(entry)?;
+        let result = p.row.result.as_ref().context("checkpoint")?;
+        let dest = m.output.join(result);
+        let source = m.scan.root.join(&entry.path);
+        let stage = self.stage(i);
+        let ready = stage
+            .join("ready")
+            .join(entry.path.file_name().context("unsafePath")?);
+        if Stamp::read(&dest).ok() != Some(p.candidate) {
+            ensure!(
+                Stamp::read(&ready)? == p.candidate && Stamp::read(&source)? == p.source,
+                "fileChanged"
+            );
+            native::publish(&ready, &dest, p.swap)?;
+        }
+        if p.row.status == Status::Compressed && m.options.output == Output::InPlace {
+            let old = if p.swap { &ready } else { &source };
+            let old_exists = match fs::symlink_metadata(old) {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            if old_exists {
+                let trash = Stamp::read(old).and_then(|s| {
+                    ensure!(s == p.source, "fileChanged");
+                    native::trash(old).map_err(Into::into)
+                });
+                if trash.is_err() {
+                    // Restore the old name before allowing cleanup of the staging directory.
+                    ensure!(Stamp::read(&dest)? == p.candidate, "fileChanged");
+                    native::publish(&dest, &ready, p.swap)?;
+                    let mut kept = p.row.clone();
+                    kept.status = Status::Kept;
+                    kept.reason = "trashFailed".into();
+                    kept.result = Some(entry.path.clone());
+                    kept.after = kept.before;
+                    self.record(&kept)?;
+                    fs::remove_file(self.pending(i))?;
+                    fs::remove_dir_all(stage)?;
+                    return Ok(kept);
+                }
+            }
+        }
+        self.record(&p.row)?;
+        fs::remove_file(self.pending(i))?;
+        fs::remove_dir_all(stage)?;
+        Ok(p.row.clone())
+    }
+    pub fn run_file(&self, i: usize, r: &Runner) -> Result<Row> {
+        let m = &self.manifest;
+        let e = &m.scan.files[i];
+        self.paths(e)?;
+        let pending = self.pending(i);
+        if pending.try_exists()? {
+            let _lock = self.publish_lock.lock().unwrap();
+            return self.replay(&load(&pending)?);
+        }
+        let source = m.scan.root.join(&e.path);
+        let row = |status, reason: &str, result, after| Row {
+            index: i,
+            file: e.path.clone(),
+            status,
+            reason: reason.into(),
+            before: e.size(),
+            after,
+            result,
+        };
+        if e.stamp.is_none() || matches!(e.kind, Kind::Link | Kind::Unreadable) {
+            let result = row(
+                Status::Skipped,
+                if e.kind == Kind::Link {
+                    "link"
+                } else {
+                    "damaged"
+                },
+                None,
+                e.size(),
+            );
+            self.record(&result)?;
+            return Ok(result);
+        }
+        let stamp = e.stamp.unwrap();
+        if Stamp::read(&source).ok() != Some(stamp) {
+            let result = row(Status::Skipped, "fileChanged", None, e.size());
+            self.record(&result)?;
+            return Ok(result);
+        }
+        let path = self.stage(i);
+        if path.try_exists()? {
+            fs::remove_dir_all(&path)?;
+        }
+        fs::create_dir(&path)?;
+        let mut stage = Workspace {
+            path,
+            cleanup: true,
+        };
+        let decision = match media::encode(r, e, &source, &stage.path, m.options) {
+            Ok(v) => v,
+            Err(error) => {
+                if r.control.get() >= DISK || is_no_space(&error) {
+                    return Err(error);
+                }
+                let reason = error.to_string();
+                match reason.as_str() {
+                    "metadata" => Decision::Keep("metadata"),
+                    "quality" | "animation" => Decision::Keep("quality"),
+                    "hdr" => Decision::Keep("hdr"),
+                    "damaged" => Decision::Skip("damaged"),
+                    _ => Decision::Skip("encodeFailed"),
+                }
+            }
+        };
+        r.check()?;
+        ensure!(Stamp::read(&source)? == stamp, "fileChanged");
+        let _lock = self.publish_lock.lock().unwrap();
+        let mut decision = decision;
+        let mut dest = e.path.clone();
+        if let Decision::Candidate(path, _) = &decision {
+            let inherit = native::metadata(&source, path);
+            if let Err(error) = inherit {
+                if error.raw_os_error() == Some(libc::ENOSPC) {
+                    return Err(error.into());
+                }
+                decision = Decision::Keep("metadata");
+            } else if !worthwhile(e.size(), fs::metadata(path)?.len()) {
+                decision = Decision::Keep("smallGain");
+            } else {
+                match self.destination(
+                    e,
+                    path.extension()
+                        .and_then(|v| v.to_str())
+                        .context("invalidTarget")?,
+                ) {
+                    Ok(p) => dest = p,
+                    Err(error) if error.to_string() == "livePhoto" => {
+                        decision = Decision::Keep("livePhoto")
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let (status, reason, content) = match decision {
+            Decision::Candidate(path, reason) => (Status::Compressed, reason, Some(path)),
+            Decision::Keep(reason) => (Status::Kept, reason, None),
+            Decision::Skip(reason) => (Status::Skipped, reason, None),
+        };
+        if content.is_none() && m.options.output == Output::InPlace {
+            let result = row(status, reason, Some(e.path.clone()), e.size());
+            self.record(&result)?;
+            return Ok(result);
+        }
+        let ready_dir = stage.path.join("ready");
+        fs::create_dir(&ready_dir)?;
+        let ready = ready_dir.join(e.path.file_name().context("unsafePath")?);
+        if let Some(path) = content {
+            fs::rename(path, &ready)?;
+        } else {
+            copy_original(&source, &ready, r)?;
+        }
+        let candidate = Stamp::read(&ready)?;
+        ensure!(Stamp::read(&source)? == stamp, "fileChanged");
+        if status != Status::Compressed {
+            ensure!(candidate.bytes == stamp.bytes, "fileChanged");
+        }
+        let swap = m.options.output == Output::InPlace && dest == e.path;
+        let result = row(status, reason, Some(dest), candidate.bytes);
+        let op = Pending {
+            row: result,
+            source: stamp,
+            candidate,
+            swap,
+        };
+        r.check()?;
+        save(&pending, &op)?;
+        stage.cleanup = false;
+        self.replay(&op)
+    }
+    pub fn failed(&self, i: usize, reason: &str) -> Result<Row> {
+        if self.pending(i).try_exists()? {
+            bail!("pendingTransaction");
+        }
+        let e = &self.manifest.scan.files[i];
+        let row = Row {
+            index: i,
+            file: e.path.clone(),
+            result: None,
+            status: Status::Skipped,
+            reason: reason.into(),
+            before: e.size(),
+            after: e.size(),
+        };
+        self.record(&row)?;
+        Ok(row)
+    }
+    pub fn finish(&self, phase: &str) -> Result<()> {
+        save(&self.dir.join("finished.json"), &(phase, now()))
+    }
+    pub fn finished(&self) -> Result<Option<(String, u64)>> {
+        let p = self.dir.join("finished.json");
+        if p.try_exists()? {
+            Ok(Some(load(&p)?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn copy_original(source: &Path, target: &Path, r: &Runner) -> Result<()> {
+    let mut reader = File::open(source)?;
+    let mut writer = File::create_new(target)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        r.check()?;
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..n])?;
+    }
+    writer.sync_all()?;
+    native::metadata(source, target)?;
+    fs::set_permissions(target, reader.metadata()?.permissions())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::{Mode, Speed},
+        process::{Control, Tools},
+    };
+    #[test]
+    fn mirror_retains_collision_sidecars_empty_dirs_and_original_identity() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path().join("photos");
+        fs::create_dir_all(root.join("trips/empty"))?;
+        let tools = Tools::locate(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .as_path(),
+        )?;
+        let control = Control::default();
+        let r = Runner {
+            tools: &tools,
+            control: &control,
+            volume: base.path(),
+            progress: &|_| {},
+        };
+        let jpg = root.join("trips/a.jpg");
+        r.run(
+            tools
+                .command("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=640x480",
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "1",
+                ])
+                .arg(&jpg),
+        )?;
+        fs::write(root.join("trips/a.avif"), "existing")?;
+        fs::write(root.join("trips/raw.xmp"), "sidecar")?;
+        let stamp = Stamp::read(&jpg)?;
+        let base_data = base.path().join("appdata");
+        let store = Store::create(
+            &base_data,
+            Scan::read(&root)?,
+            Options {
+                mode: Mode::Everyday,
+                speed: Speed::Compact,
+                output: Output::Mirror,
+            },
+        )?;
+        store.directories()?;
+        for i in 0..store.manifest.scan.files.len() {
+            store.run_file(i, &r)?;
+        }
+        let out = &store.manifest.output;
+        assert!(out.join("trips/empty").is_dir());
+        assert_eq!(fs::read(out.join("trips/a.avif"))?, b"existing");
+        assert_eq!(fs::read(out.join("trips/raw.xmp"))?, b"sidecar");
+        assert!(out.join("trips/a (1).avif").is_file());
+        assert_eq!(Stamp::read(&jpg)?, stamp);
+        let rows = Store::active(&base_data)?.unwrap().rows()?;
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.status == Status::Compressed)
+                .count(),
+            1
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(fs::read_dir(store.dir.join("pending"))?.next().is_none());
+        Ok(())
+    }
+}

@@ -5,6 +5,7 @@ mod native;
 mod picture;
 mod process;
 mod scan;
+mod store;
 mod video;
 
 fn main() {
