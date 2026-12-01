@@ -1,0 +1,57 @@
+export const zh = navigator.language.toLowerCase().startsWith("zh");
+export const t = (cn: string, en: string) => zh ? cn : en;
+export const appName = t("轻羽 Plume", "Plume");
+export const formatNumber = (n: number) => n.toLocaleString(zh ? "zh-CN" : "en-US");
+export function size(n: number) {
+  if (n < 1000) return formatNumber(n) + " B";
+  const scale = Math.min(4, Math.floor(Math.log(n) / Math.log(1000)));
+  return Number((n / 1000 ** scale).toFixed(1)) + " " + ["B", "KB", "MB", "GB", "TB"][scale];
+}
+export function time(ms: number) {
+  const seconds = Math.floor(ms / 1000);
+  const hours = Math.floor(seconds / 3600);
+  return [hours || null, Math.floor(seconds / 60) % 60, seconds % 60]
+    .filter(n => n !== null).map((n, i) => i ? String(n).padStart(2, "0") : String(n)).join(":");
+}
+export const labels: Record<string, string> = {
+  compressed: t("已压缩", "Compressed"), kept: t("自动保留", "Kept original"), skipped: t("跳过", "Skipped"),
+  raw: t("相机底片已原样保留，方便以后调色。", "The camera original is intact for future editing."),
+  modern: t("原图已采用紧凑格式，已原样保留。", "The image already uses a compact format."),
+  livePhoto: t("保留原件以维持实况照片配对。", "Kept the original to preserve its Live Photo pairing."),
+  auxiliary: t("保留原图中的景深或高光信息。", "Kept the original depth or highlight information."),
+  multiFrame: t("保留原文件中的所有页面或画面。", "Kept every page or frame in the original."),
+  multiTrack: t("保留原视频中的多路画面。", "Kept all video tracks in the original."),
+  cameraVideo: t("保留拍摄原片，方便日后编辑。", "Kept the camera original for editing."),
+  lowRate: t("视频已经很紧凑，再压缩容易损失细节。", "The video is already compact. Re-encoding could lose detail."),
+  alphaVideo: t("保留原视频的透明背景。", "Kept the transparent background."),
+  hdr: t("保留原片的高光与色彩信息。", "Kept the original highlight and color information."),
+  lossless: t("已无损压缩并校验还原结果。", "Compressed losslessly and verified the decoded result."),
+  photo: t("已压缩图片，并核对拍摄信息。", "Compressed the image and checked its metadata."),
+  video: t("已压缩视频，并核对画面、音轨及拍摄信息。", "Compressed the video and checked its tracks and metadata."),
+  metadata: t("部分拍摄或文件信息无法完整继承，已保留原件。", "Some metadata could not be preserved. Kept the original."),
+  quality: t("输出未通过画面完整性校验，已保留原件。", "The output did not pass verification. Kept the original."),
+  smallGain: t("节省空间不超过 5%，已保留原件。", "Savings were 5% or less. Kept the original."),
+  nonMedia: t("其他类型的文件，按原目录结构保留。", "Other file type, retained in its original folder structure."),
+  damaged: t("文件无法读取或解码，已跳过。", "The file could not be read or decoded."),
+  link: t("已跳过文件链接，避免处理目录外的内容。", "Skipped a link to avoid processing files outside the folder."),
+  encodeFailed: t("此文件未能完成压缩。", "The encoder could not finish this file."),
+  fileChanged: t("文件在扫描后发生变化，已跳过。", "The file changed after scanning."),
+  fileAccess: t("源文件或输出位置无法访问。", "The source or output location could not be accessed."),
+  trashFailed: t("系统未能回收原件，已保留原文件。", "The original could not be moved to Trash and was kept."),
+};
+export function message(err: unknown) {
+  const value = String(err);
+  const errors: Record<string, string> = {
+    selectFolder: t("请选择一个文件夹。", "Choose a folder to continue."),
+    scanChanged: t("文件夹已变化，请重新选择。", "Select the folder again."),
+    folderAccess: t("无法读取此文件夹，请检查访问权限。", "Cannot read this folder. Check its permissions."),
+    folderWrite: t("输出位置没有写入权限，请选择其他位置或调整权限。", "The output location is not writable. Check permissions or choose another folder."),
+    emptyFolder: t("文件夹中没有可处理的文件。", "This folder contains no files."),
+    lowDisk: t("目标磁盘剩余空间低于 3 GB。请先释放空间。", "Less than 3 GB is available. Free up storage to continue."),
+    enginesMissing: t("安装包中的媒体工具不完整，请重新安装轻羽。", "Media tools are missing. Reinstall Plume."),
+    folderChanged: t("原目录或输出目录已移动，请放回原位置后继续。", "Restore the source and output folders to their original locations."),
+    pendingTransaction: t("文件发布尚未完成。请检查输出目录的权限后继续。", "A file is awaiting recovery. Check output permissions and resume."),
+  };
+  const key = Object.keys(errors).find(k => value.includes(k));
+  return key ? errors[key] : t("操作未完成，请检查文件夹权限和磁盘空间。", "Could not complete the operation. Check folder access and available storage.");
+}
