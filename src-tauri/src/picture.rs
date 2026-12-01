@@ -201,8 +201,8 @@ pub fn encode(
             let timing = String::from_utf8_lossy(&timing);
             let deltas: Vec<u32> = timing
                 .lines()
-                .filter_map(|line| line.split("Duration ").nth(1))
-                .filter_map(|s| s.split('(').nth(1)?.split('/').next()?.parse().ok())
+                .filter_map(|line| line.split("[duration ").nth(1))
+                .filter_map(|s| s.split('(').nth(1)?.split_whitespace().next()?.parse().ok())
                 .collect();
             if deltas != expected_delays {
                 bail!("animation");

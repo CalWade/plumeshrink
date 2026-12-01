@@ -120,4 +120,57 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn animation_preserves_every_frame_and_delay() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let src = folder.path().join("motion.gif");
+        let tools = Tools::locate(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .as_path(),
+        )?;
+        let control = Control::default();
+        let runner = Runner {
+            tools: &tools,
+            control: &control,
+            volume: folder.path(),
+            progress: &|_| {},
+        };
+        runner.run(
+            tools
+                .command("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=128x96:rate=5",
+                    "-frames:v",
+                    "3",
+                ])
+                .arg(&src),
+        )?;
+        let entry = &Scan::read(folder.path())?.files[0];
+        let stage = tempfile::tempdir_in(folder.path())?;
+        let result = encode(
+            &runner,
+            entry,
+            &src,
+            stage.path(),
+            Options {
+                mode: Mode::Everyday,
+                output: Output::Mirror,
+                speed: Speed::Compact,
+            },
+        )?;
+        let Decision::Candidate(file, _) = result else {
+            anyhow::bail!("animation was not encoded")
+        };
+        let info =
+            String::from_utf8(runner.run(tools.command("avifdec").arg("--info").arg(file))?)?;
+        assert_eq!(info.matches("(200 timescales)] [128x96]").count(), 3);
+        Ok(())
+    }
 }
