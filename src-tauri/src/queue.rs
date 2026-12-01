@@ -42,6 +42,7 @@ pub struct Snapshot {
     pub fraction: f64,
     pub current: Vec<PathBuf>,
     pub elapsed_ms: u64,
+    pub free: Option<u64>,
 }
 struct Job {
     store: Arc<Store>,
@@ -99,6 +100,11 @@ impl Job {
             .map(|(i, f)| m.scan.files[*i].size() as f64 * f)
             .sum::<f64>();
         Snapshot {
+            free: if self.phase == "lowDisk" {
+                fs2::available_space(&m.output).ok()
+            } else {
+                None
+            },
             phase: self.phase.clone(),
             message: self.error.clone(),
             root: Some(m.scan.root.clone()),
