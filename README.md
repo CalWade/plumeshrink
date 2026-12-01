@@ -25,6 +25,12 @@
   * **防爆盘保护**：磁盘剩余空间低于 3 GB 时自动安全暂停并清理临时文件，清理空间后支持断点续传。
 * **本机处理**。可拖入整个文件夹。后台队列在处理时阻止系统自动休眠，完成后支持在 Finder 打开结果和导出 CSV 明细。
 
+原片保险箱从 JPEG 生成的 `.jxl` 可用随包解码器还原。在图片目录运行以下命令，会生成与原始 JPEG 字节相同的文件。
+
+```bash
+"/Applications/Plume.app/Contents/Resources/engines/bin/djxl" "照片.jxl" "还原的照片.jpg"
+```
+
 ## 🛠 技术栈
 
 * **桌面与调度**使用 Tauri v2 和 Rust。图片并行、视频独占队列，单文件以持久化记录恢复。通过 ImageIO 读取图像，使用 Darwin `copyfile` 克隆扩展属性，通过 macOS 废纸篓回收已替换的原件。
