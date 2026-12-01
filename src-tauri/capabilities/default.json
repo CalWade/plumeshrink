@@ -1,0 +1,12 @@
+{
+  "identifier": "main-window",
+  "description": "Local folder selection, report export and native drag and drop",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "dialog:allow-save"
+  ]
+}

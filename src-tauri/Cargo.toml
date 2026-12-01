@@ -1,0 +1,34 @@
+[package]
+name = "plumeshrink"
+version = "0.1.0"
+description = "Local macOS media compression"
+edition = "2021"
+license = "MIT"
+default-run = "plumeshrink"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+cc = "1"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tempfile = "3"
+walkdir = "2"
+fs2 = "0.4"
+libc = "0.2"
+uuid = { version = "1", features = ["v4"] }
+unicode-normalization = "0.1"
+sha2 = "0.10"
+csv = "1"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = true
+opt-level = "s"
