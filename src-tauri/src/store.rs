@@ -640,7 +640,7 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o444))?;
         let tag = "com.apple.metadata:_kMDItemUserTags";
         let value = b"<?xml version=\"1.0\"?><plist version=\"1.0\"><array><string>Plume</string></array></plist>";
-        let attribute = |file: &Path, bytes: Option<&[u8]>| -> Result<Vec<u8>> {
+        let attribute = |file: &Path, tag: &str, bytes: Option<&[u8]>| -> Result<Vec<u8>> {
             let mut xattr = std::process::Command::new("/usr/bin/xattr");
             if let Some(bytes) = bytes {
                 xattr.args(["-w", tag, std::str::from_utf8(bytes)?]);
@@ -651,7 +651,9 @@ mod tests {
             ensure!(out.status.success(), "xattr");
             Ok(out.stdout)
         };
-        attribute(&jpg, Some(value))?;
+        attribute(&jpg, tag, Some(value))?;
+        let download = "com.apple.quarantine";
+        attribute(&jpg, download, Some(b"0082;60000000;Plume Test;"))?;
         let stamp = Stamp::read(&jpg)?;
         let base_data = base.path().join("appdata");
         let store = Store::create(
@@ -681,7 +683,16 @@ mod tests {
             1
         );
         let encoded = out.join("trips/a (1).avif");
-        assert_eq!(attribute(&jpg, None)?, attribute(&encoded, None)?);
+        assert_eq!(attribute(&jpg, tag, None)?, attribute(&encoded, tag, None)?);
+        let origin = |path: &Path| -> Result<String> {
+            let record = String::from_utf8(attribute(path, download, None)?)?;
+            Ok(record
+                .split_once(';')
+                .context("missing download origin")?
+                .1
+                .to_owned())
+        };
+        assert_eq!(origin(&jpg)?, origin(&encoded)?);
         assert_eq!(
             fs::metadata(&jpg)?.created()?,
             fs::metadata(&encoded)?.created()?

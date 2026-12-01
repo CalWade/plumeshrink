@@ -80,10 +80,52 @@ int plume_png_frame(void *source, size_t index, const char *output, uint32_t *du
     }
 }
 
+static const char download_attr[] = "com.apple.quarantine";
+
+static int download_record(const char *path, NSData **out) {
+    ssize_t length = getxattr(path, download_attr, NULL, 0, 0, 0);
+    if (length < 0) return (errno == ENOATTR || errno == ENOTSUP) ? 0 : errno;
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)length];
+    ssize_t read = getxattr(path, download_attr, data.mutableBytes, data.length, 0, 0);
+    if (read < 0) return errno;
+    if (read != length) return EIO;
+    *out = data;
+    return 0;
+}
+
+static int copy_download_origin(const char *src, const char *dst) {
+    @autoreleasepool {
+        NSData *source = nil, *current = nil;
+        int error = download_record(src, &source);
+        if (error || !source) return error;
+        error = download_record(dst, &current);
+        if (error || [source isEqualToData:current]) return error;
+
+        // copyfile may issue a fresh quarantine record, changing its timestamp and
+        // dropping the originating app. Keep the destination's system-assigned flags.
+        NSData *record = source;
+        if (current) {
+            NSData *separator = [NSData dataWithBytes:";" length:1];
+            NSRange from = [source rangeOfData:separator options:0 range:NSMakeRange(0, source.length)];
+            NSRange to = [current rangeOfData:separator options:0 range:NSMakeRange(0, current.length)];
+            if (from.location == NSNotFound || to.location == NSNotFound) return 0;
+            NSMutableData *merged = [[current subdataWithRange:NSMakeRange(0, to.location)] mutableCopy];
+            [merged appendData:[source subdataWithRange:NSMakeRange(from.location, source.length - from.location)]];
+            record = merged;
+        }
+        if (setxattr(dst, download_attr, record.bytes, record.length, 0, 0) != 0) return errno;
+        NSData *written = nil;
+        error = download_record(dst, &written);
+        return error ? error : ([record isEqualToData:written] ? 0 : EIO);
+    }
+}
+
 int plume_metadata(const char *src, const char *dst) {
     struct stat info;
     if (stat(src, &info) < 0) return errno;
     if (copyfile(src, dst, NULL, COPYFILE_XATTR) != 0) return errno;
+    int error = copy_download_origin(src, dst);
+    if (error) return error;
     // APFS can clamp birth time when updating modification time. Set both in one call.
     struct attrlist attrs = { .bitmapcount = ATTR_BIT_MAP_COUNT,
         .commonattr = ATTR_CMN_CRTIME | ATTR_CMN_MODTIME };
