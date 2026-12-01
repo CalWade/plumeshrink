@@ -12,7 +12,7 @@ mod video;
 use model::{Options, Row};
 use queue::{Manager, ScanResult, Snapshot};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use tauri::{Manager as _, State};
+use tauri::{Emitter, Manager as _, State};
 
 async fn blocking<T: Send + 'static>(
     task: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
@@ -75,9 +75,13 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let tools = process::Tools::locate(&app.path().resource_dir()?)?;
+            let handle = app.handle().clone();
             app.manage(Manager::open(
                 app.path().app_data_dir()?.join("queue"),
                 tools,
+                move || {
+                    let _ = handle.emit("plume-job-updated", ());
+                },
             )?);
             Ok(())
         })

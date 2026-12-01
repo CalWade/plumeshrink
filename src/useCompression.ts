@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -15,6 +16,8 @@ export function useCompression() {
   const canStart = computed(() => !!folder.value?.files && !scanning.value && !busy.value);
   let request = 0, timer: ReturnType<typeof setTimeout> | undefined, disposed = false;
   let unlisten: (() => void) | undefined;
+  let unlistenPhase: (() => void) | undefined;
+  let refreshId = 0;
 
   async function select(path: string) {
     const seq = ++request;
@@ -35,15 +38,20 @@ export function useCompression() {
     if (folder.value) await select(folder.value.root);
   }
   async function refresh() {
-    job.value = await invoke<Snapshot>("job_status");
-    if (finished(job.value.phase)) {
-      rows.value = await invoke<Row[]>("report_rows");
+    const id = ++refreshId;
+    const snapshot = await invoke<Snapshot>("job_status");
+    if (id !== refreshId || disposed) return;
+    job.value = snapshot;
+    if (finished(snapshot.phase)) {
+      const result = await invoke<Row[]>("report_rows");
+      if (id !== refreshId || disposed) return;
+      rows.value = result;
       view.value = "report";
-    } else if (job.value.phase !== "idle") view.value = "progress";
+    } else if (snapshot.phase !== "idle") view.value = "progress";
   }
   function poll() {
     clearTimeout(timer);
-    if (disposed || view.value !== "progress") return;
+    if (disposed || view.value !== "progress" || ["paused","lowDisk","interrupted"].includes(job.value?.phase ?? "")) return;
     timer = setTimeout(async () => {
       try { await refresh(); } catch (e) { error.value = message(e); }
       poll();
@@ -78,13 +86,17 @@ export function useCompression() {
   }
   async function reveal() {try {await invoke("reveal_output");} catch(e){error.value=message(e);}}
   function home() {
-    clearTimeout(timer);++request;view.value="home";job.value=undefined;folder.value=undefined;rows.value=[];
+    clearTimeout(timer);++request;++refreshId;view.value="home";job.value=undefined;folder.value=undefined;rows.value=[];
     error.value="";notice.value="";modal.value=null;
   }
   onMounted(async () => {
     if (!isTauri()) return;
     try {
       await getCurrentWindow().setTitle(appName);
+      unlistenPhase=await listen("plume-job-updated",async()=>{
+        if(view.value!=="progress") return;
+        try {await refresh();poll();} catch(e){error.value=message(e);}
+      });
       unlisten=await getCurrentWebview().onDragDropEvent(({payload})=>{
         if (view.value!=="home" || busy.value) return;
         drag.value=payload.type==="enter" || payload.type==="over";
@@ -94,6 +106,6 @@ export function useCompression() {
       await refresh();poll();
     } catch(e){error.value=message(e);}
   });
-  onUnmounted(()=>{disposed=true;clearTimeout(timer);unlisten?.();});
+  onUnmounted(()=>{disposed=true;clearTimeout(timer);unlisten?.();unlistenPhase?.();});
   return {view,options,folder,job,rows,busy,scanning,drag,error,notice,modal,advanced,canStart,choose,select,updateOutput,start,action,exportReport,reveal,home};
 }

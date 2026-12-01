@@ -144,10 +144,15 @@ pub struct Manager {
     tools: Tools,
     state: Mutex<State>,
     control: Control,
+    phase_changed: Box<dyn Fn() + Send + Sync>,
     _lock: File,
 }
 impl Manager {
-    pub fn open(data: PathBuf, tools: Tools) -> Result<Arc<Self>> {
+    pub fn open(
+        data: PathBuf,
+        tools: Tools,
+        phase_changed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
         fs::create_dir_all(&data)?;
         let lock = fs::OpenOptions::new()
             .create(true)
@@ -169,6 +174,7 @@ impl Manager {
                 job,
             }),
             control: Control::default(),
+            phase_changed: Box::new(phase_changed),
             _lock: lock,
         }))
     }
@@ -240,6 +246,7 @@ impl Manager {
                     j.active.clear();
                 }
             }
+            (manager.phase_changed)();
         });
     }
     pub fn stop_for_exit(&self) -> bool {
@@ -498,6 +505,45 @@ mod tests {
     }
 
     #[test]
+    fn disk_cutoff_and_exit_resume_only_unfinished_files() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path().join("input");
+        fs::create_dir(&root)?;
+        for n in 0..90 {
+            fs::write(root.join(format!("note-{n}.txt")), b"original")?;
+        }
+        let data = base.path().join("queue");
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
+        let manager = Manager::open(data.clone(), tools.clone(), || {})?;
+        let scan = manager.scan(root.clone(), false, "disk".into())?;
+        manager.start(
+            &scan.id,
+            Options {
+                mode: Mode::Everyday,
+                output: Output::Mirror,
+                speed: Speed::Compact,
+            },
+            true,
+        )?;
+        manager.control.disk();
+        let paused = wait_for(&manager, &["lowDisk"])?;
+        assert!(paused.completed < paused.total && paused.free.is_some());
+        manager.action("resume")?;
+        assert!(manager.stop_for_exit());
+        wait_for(&manager, &["interrupted"])?;
+        drop(manager);
+        let restored = Manager::open(data, tools, || {})?;
+        assert_eq!(restored.snapshot().phase, "interrupted");
+        restored.action("resume")?;
+        let done = wait_for(&restored, &["finished"])?;
+        assert_eq!(done.completed, 90);
+        let out = done.output.unwrap();
+        assert_eq!(fs::read_dir(out)?.count(), 90);
+        assert_eq!(fs::read_dir(root)?.count(), 90);
+        Ok(())
+    }
+
+    #[test]
     fn pause_resume_export_and_reopen_completed_queue() -> Result<()> {
         let base = tempfile::tempdir()?;
         let root = base.path().join("input");
@@ -508,7 +554,7 @@ mod tests {
         fs::write(root.join("=SUM(1,2).txt"), b"sample")?;
         let data = base.path().join("data");
         let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
-        let manager = Manager::open(data.clone(), tools.clone())?;
+        let manager = Manager::open(data.clone(), tools.clone(), || {})?;
         let scan = manager.scan(root, false, "fixture".into())?;
         manager.start(
             &scan.id,
@@ -528,7 +574,7 @@ mod tests {
         manager.export(&csv, vec!["a".into(); 6], BTreeMap::new())?;
         assert!(fs::read_to_string(csv)?.contains("'=SUM"));
         drop(manager);
-        let restored = Manager::open(data, tools)?;
+        let restored = Manager::open(data, tools, || {})?;
         assert_eq!(restored.snapshot().phase, "finished");
         assert_eq!(restored.rows().len(), 31);
         Ok(())
