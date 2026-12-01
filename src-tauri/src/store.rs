@@ -224,8 +224,23 @@ impl Store {
         for parent in std::iter::once(Path::new(""))
             .chain(self.manifest.scan.directories.iter().map(PathBuf::as_path))
         {
-            let folder = safe_dir(&self.manifest.output, parent, false)?;
-            for child in fs::read_dir(&folder)? {
+            let folder = self.manifest.output.join(parent);
+            if safe_dir(&self.manifest.output, parent, false).is_err() {
+                continue;
+            }
+            let children = match fs::read_dir(&folder) {
+                Ok(children) => children,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e.into()),
+            };
+            for child in children {
                 let child = child?;
                 let name = child.file_name();
                 let Some(i) = name

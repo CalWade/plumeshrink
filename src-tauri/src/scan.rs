@@ -160,14 +160,14 @@ fn kind(path: &Path) -> std::io::Result<Kind> {
         Webp
     } else if b.get(4..8) == Some(b"ftyp") {
         let len = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
-        let brands: Vec<_> = b[8..len.min(n).max(8)].chunks_exact(4).collect();
-        if brands.contains(&b"crx ".as_slice()) {
+        let (brands, _) = b[8..len.min(n).max(8)].as_chunks::<4>();
+        if brands.contains(b"crx ") {
             Raw
-        } else if brands.iter().any(|&v| matches!(v, b"avif" | b"avis")) {
+        } else if brands.iter().any(|v| matches!(v, b"avif" | b"avis")) {
             Avif
         } else if brands
             .iter()
-            .any(|&v| matches!(v, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"))
+            .any(|v| matches!(v, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"))
         {
             Heic
         } else {
@@ -220,6 +220,7 @@ impl Scan {
         if !root.is_dir() || root.parent().is_none() {
             bail!("selectFolder")
         }
+        fs::read_dir(&root).context("folderAccess")?;
         let mut files = Vec::new();
         let mut directories = Vec::new();
         let mut live_images = HashSet::new();
