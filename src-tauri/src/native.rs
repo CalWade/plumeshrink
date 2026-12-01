@@ -1,0 +1,95 @@
+use std::{
+    ffi::{CStr, CString},
+    io,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+};
+
+extern "C" {
+    fn plume_image(path: *const i8, kind: *mut i8, size: usize, values: *mut u64) -> i32;
+    fn plume_metadata(src: *const i8, dst: *const i8) -> i32;
+    fn plume_publish(src: *const i8, dst: *const i8, swap: i32) -> i32;
+    fn plume_trash(path: *const i8) -> i32;
+    fn plume_awake() -> u32;
+    fn plume_release(id: u32);
+    fn plume_image_workers() -> i32;
+}
+
+fn path_arg(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)
+}
+
+fn checked(errno: i32) -> io::Result<()> {
+    if errno == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(errno))
+    }
+}
+
+pub fn metadata(source: &Path, target: &Path) -> io::Result<()> {
+    let (source, target) = (path_arg(source)?, path_arg(target)?);
+    checked(unsafe { plume_metadata(source.as_ptr(), target.as_ptr()) })
+}
+
+pub fn publish(source: &Path, target: &Path, swap: bool) -> io::Result<()> {
+    let (source, target) = (path_arg(source)?, path_arg(target)?);
+    checked(unsafe { plume_publish(source.as_ptr(), target.as_ptr(), i32::from(swap)) })
+}
+
+pub fn trash(path: &Path) -> io::Result<()> {
+    checked(unsafe { plume_trash(path_arg(path)?.as_ptr()) })
+}
+
+#[derive(Debug)]
+pub struct Image {
+    pub kind: String,
+    pub frames: u64,
+    pub width: u64,
+    pub height: u64,
+    pub alpha: bool,
+    pub depth: u64,
+}
+
+pub fn image(path: &Path) -> Option<Image> {
+    let path = path_arg(path).ok()?;
+    let mut kind = [0i8; 160];
+    let mut values = [0u64; 5];
+    if unsafe {
+        plume_image(
+            path.as_ptr(),
+            kind.as_mut_ptr(),
+            kind.len(),
+            values.as_mut_ptr(),
+        )
+    } == 0
+    {
+        return None;
+    }
+    Some(Image {
+        kind: unsafe { CStr::from_ptr(kind.as_ptr()) }
+            .to_str()
+            .ok()?
+            .to_owned(),
+        frames: values[0],
+        width: values[1],
+        height: values[2],
+        alpha: values[3] != 0,
+        depth: values[4],
+    })
+}
+
+pub struct Awake(u32);
+impl Awake {
+    pub fn new() -> Self {
+        Self(unsafe { plume_awake() })
+    }
+}
+impl Drop for Awake {
+    fn drop(&mut self) {
+        unsafe { plume_release(self.0) };
+    }
+}
+pub fn workers() -> usize {
+    unsafe { plume_image_workers() as usize }
+}

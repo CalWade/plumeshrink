@@ -1,0 +1,83 @@
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#include <copyfile.h>
+#include <sys/attr.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/xattr.h>
+#include <errno.h>
+#include <stdio.h>
+
+static NSURL *file_url(const char *path) {
+    return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+}
+
+int plume_image(const char *path, char *type, size_t size, uint64_t *values) {
+    @autoreleasepool {
+        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)file_url(path), NULL);
+        if (!source) return 0;
+        NSString *uti = (__bridge NSString *)CGImageSourceGetType(source);
+        BOOL raw = uti && [[UTType typeWithIdentifier:uti] conformsToType:UTTypeRAWImage];
+        snprintf(type, size, "%s", raw ? "public.camera-raw-image" : (uti.UTF8String ?: ""));
+        values[0] = CGImageSourceGetCount(source);
+        NSDictionary *props = values[0] ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL)) : nil;
+        values[1] = [props[(__bridge id)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+        values[2] = [props[(__bridge id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+        values[3] = [props[(__bridge id)kCGImagePropertyHasAlpha] boolValue];
+        values[4] = [props[(__bridge id)kCGImagePropertyDepth] unsignedLongLongValue];
+        CFRelease(source);
+        return values[0] > 0 && values[1] > 0 && values[2] > 0;
+    }
+}
+
+int plume_metadata(const char *src, const char *dst) {
+    struct stat info;
+    if (stat(src, &info) < 0) return errno;
+    if (copyfile(src, dst, NULL, COPYFILE_XATTR) != 0) return errno;
+    // APFS can clamp birth time when updating modification time. Set both in one call.
+    struct attrlist attrs = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_CRTIME | ATTR_CMN_MODTIME };
+    struct { struct timespec created, modified; } times = { info.st_birthtimespec, info.st_mtimespec };
+    if (setattrlist(dst, &attrs, &times, sizeof(times), 0) != 0) return errno;
+    struct stat result;
+    if (stat(dst, &result) != 0) return errno;
+    if (info.st_mtimespec.tv_sec != result.st_mtimespec.tv_sec ||
+        info.st_mtimespec.tv_nsec != result.st_mtimespec.tv_nsec ||
+        info.st_birthtimespec.tv_sec != result.st_birthtimespec.tv_sec ||
+        info.st_birthtimespec.tv_nsec != result.st_birthtimespec.tv_nsec) return EIO;
+    return 0;
+}
+
+int plume_trash(const char *path) {
+    @autoreleasepool {
+        NSError *error = nil;
+        if ([[NSFileManager defaultManager] trashItemAtURL:file_url(path) resultingItemURL:nil error:&error]) return 0;
+        NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+        return [underlying.domain isEqual:NSPOSIXErrorDomain] ? (int)underlying.code : EACCES;
+    }
+}
+
+int plume_publish(const char *from, const char *to, int swap) {
+    return renamex_np(from, to, swap ? RENAME_SWAP : RENAME_EXCL) == 0 ? 0 : errno;
+}
+
+uint32_t plume_awake(void) {
+    IOPMAssertionID identifier = kIOPMNullAssertionID;
+    IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep,
+        kIOPMAssertionLevelOn, CFSTR("Plume media compression"), &identifier);
+    return identifier;
+}
+
+void plume_release(uint32_t identifier) {
+    if (identifier != kIOPMNullAssertionID) IOPMAssertionRelease(identifier);
+}
+
+int plume_image_workers(void) {
+    int cores = 0;
+    size_t length = sizeof(cores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &length, NULL, 0) != 0)
+        sysctlbyname("hw.physicalcpu", &cores, &length, NULL, 0);
+    return cores > 0 ? MIN(cores, 6) : 4;
+}

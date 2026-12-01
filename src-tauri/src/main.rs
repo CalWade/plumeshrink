@@ -1,3 +1,6 @@
+mod native;
+mod scan;
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

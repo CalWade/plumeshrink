@@ -1,0 +1,324 @@
+use crate::native;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+use unicode_normalization::UnicodeNormalization;
+use walkdir::WalkDir;
+
+pub const FLOOR: u64 = 3_000_000_000;
+pub fn warning_limit(bytes: u64) -> u64 {
+    bytes / 2 + 5_000_000_000
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Jpeg,
+    Png,
+    Tiff,
+    Bmp,
+    Heic,
+    Avif,
+    Jxl,
+    Webp,
+    Gif,
+    Raw,
+    Image,
+    Video,
+    Other,
+    Suspect,
+    Unreadable,
+    Link,
+}
+impl Kind {
+    pub fn image(self) -> bool {
+        matches!(
+            self,
+            Self::Jpeg
+                | Self::Png
+                | Self::Tiff
+                | Self::Bmp
+                | Self::Heic
+                | Self::Avif
+                | Self::Jxl
+                | Self::Webp
+                | Self::Gif
+                | Self::Raw
+                | Self::Image
+        )
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub device: u64,
+    pub inode: u64,
+    pub bytes: u64,
+    pub seconds: i64,
+    pub nanos: i64,
+}
+impl From<&fs::Metadata> for Stamp {
+    fn from(m: &fs::Metadata) -> Self {
+        Self {
+            device: m.dev(),
+            inode: m.ino(),
+            bytes: m.len(),
+            seconds: m.mtime(),
+            nanos: m.mtime_nsec(),
+        }
+    }
+}
+impl Stamp {
+    pub fn read(path: &Path) -> Result<Self> {
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_file() {
+            bail!("fileChanged")
+        }
+        Ok(Self::from(&m))
+    }
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub stamp: Option<Stamp>,
+    pub live: bool,
+}
+impl Entry {
+    pub fn size(&self) -> u64 {
+        self.stamp.map(|s| s.bytes).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Scan {
+    pub root: PathBuf,
+    pub files: Vec<Entry>,
+    pub directories: Vec<PathBuf>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub root: PathBuf,
+    pub images: usize,
+    pub videos: usize,
+    pub files: usize,
+    pub bytes: u64,
+    pub free: u64,
+    pub recommended: u64,
+}
+
+pub fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .nfd()
+        .collect::<String>()
+        .to_lowercase()
+}
+pub fn ext(path: &Path) -> String {
+    path.extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+fn kind(path: &Path) -> std::io::Result<Kind> {
+    use Kind::*;
+    let mut buffer = [0u8; 512];
+    let n = fs::File::open(path)?.read(&mut buffer)?;
+    let b = &buffer[..n];
+    let suffix = ext(path);
+    let raw_suffix = matches!(
+        suffix.as_str(),
+        "arw" | "dng" | "cr3" | "cr2" | "nef" | "nrw" | "orf" | "rw2" | "raf" | "srw" | "pef"
+    );
+    let format = if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Jpeg
+    } else if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Png
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Gif
+    } else if b.starts_with(b"BM") {
+        Bmp
+    } else if b.starts_with(b"FUJIFILMCCD-RAW") {
+        Raw
+    } else if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
+        if raw_suffix || native::image(path).is_some_and(|i| i.kind.contains("camera-raw")) {
+            Raw
+        } else {
+            Tiff
+        }
+    } else if b.starts_with(&[0xff, 0x0a]) || b.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+        Jxl
+    } else if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
+        Webp
+    } else if b.get(4..8) == Some(b"ftyp") {
+        let len = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
+        let brands: Vec<_> = b[8..len.min(n).max(8)].chunks_exact(4).collect();
+        if brands.contains(&b"crx ".as_slice()) {
+            Raw
+        } else if brands.iter().any(|&v| matches!(v, b"avif" | b"avis")) {
+            Avif
+        } else if brands
+            .iter()
+            .any(|&v| matches!(v, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"))
+        {
+            Heic
+        } else {
+            Video
+        }
+    } else if matches!(b.get(4..8), Some(b"moov" | b"mdat" | b"wide" | b"free"))
+        || b.starts_with(b"\x1a\x45\xdf\xa3")
+        || b.starts_with(b"\x06\x0e\x2b\x34")
+        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"AVI "))
+        || (b.first() == Some(&0x47) && b.get(188) == Some(&0x47))
+    {
+        Video
+    } else if let Some(i) = native::image(path) {
+        if i.kind.contains("camera-raw") {
+            Raw
+        } else {
+            Image
+        }
+    } else if raw_suffix
+        || matches!(
+            suffix.as_str(),
+            "heic"
+                | "jpg"
+                | "jpeg"
+                | "png"
+                | "bmp"
+                | "gif"
+                | "tiff"
+                | "webp"
+                | "avif"
+                | "jxl"
+                | "mov"
+                | "mp4"
+                | "mkv"
+                | "m4v"
+                | "avi"
+                | "mxf"
+        )
+    {
+        Suspect
+    } else {
+        Other
+    };
+    Ok(format)
+}
+
+impl Scan {
+    pub fn read(input: &Path) -> Result<Self> {
+        let root = input.canonicalize().context("folderAccess")?;
+        if !root.is_dir() || root.parent().is_none() {
+            bail!("selectFolder")
+        }
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
+        let mut live_images = HashSet::new();
+        let mut live_movies = HashSet::new();
+        for item in WalkDir::new(&root)
+            .min_depth(1)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            let (path, error) = match item {
+                Ok(item) => (item.into_path(), false),
+                Err(error) => (
+                    error
+                        .path()
+                        .ok_or_else(|| anyhow!("folderAccess"))?
+                        .to_owned(),
+                    true,
+                ),
+            };
+            let relative = path.strip_prefix(&root)?.to_owned();
+            let meta = fs::symlink_metadata(&path).ok();
+            if !error && meta.as_ref().is_some_and(|m| m.is_dir()) {
+                directories.push(relative);
+                continue;
+            }
+            let k = match &meta {
+                Some(m) if m.is_symlink() => Kind::Link,
+                Some(m) if !error && m.is_file() => kind(&path).unwrap_or(Kind::Unreadable),
+                _ => Kind::Unreadable,
+            };
+            let stem = path_key(&relative.with_extension(""));
+            if matches!(k, Kind::Jpeg | Kind::Heic) {
+                live_images.insert(stem.clone());
+            }
+            if k == Kind::Video && ext(&relative) == "mov" {
+                live_movies.insert(stem);
+            }
+            files.push(Entry {
+                path: relative,
+                kind: k,
+                stamp: meta.filter(|m| m.is_file()).as_ref().map(Into::into),
+                live: false,
+            });
+        }
+        for entry in &mut files {
+            let stem = path_key(&entry.path.with_extension(""));
+            entry.live = (matches!(entry.kind, Kind::Heic | Kind::Jpeg)
+                && live_movies.contains(&stem))
+                || (entry.kind == Kind::Video
+                    && ext(&entry.path) == "mov"
+                    && live_images.contains(&stem));
+        }
+        Ok(Self {
+            root,
+            files,
+            directories,
+        })
+    }
+
+    pub fn preview(&self, in_place: bool) -> Result<Preview> {
+        let target = if in_place {
+            self.root.as_path()
+        } else {
+            self.root.parent().context("folderAccess")?
+        };
+        tempfile::Builder::new()
+            .prefix(".plume-access-")
+            .tempfile_in(target)
+            .context("folderWrite")?;
+        let bytes = self.files.iter().map(Entry::size).sum();
+        Ok(Preview {
+            root: self.root.clone(),
+            images: self.files.iter().filter(|e| e.kind.image()).count(),
+            videos: self.files.iter().filter(|e| e.kind == Kind::Video).count(),
+            files: self.files.len(),
+            bytes,
+            free: fs2::available_space(target)?,
+            recommended: warning_limit(bytes),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    #[test]
+    fn finds_real_content_pairs_and_does_not_follow_links() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("empty")).unwrap();
+        fs::write(dir.path().join("p.jpg"), b"\xff\xd8\xff\xe0").unwrap();
+        fs::write(dir.path().join("p.mov"), b"\0\0\0\x14ftypqt  \0\0\0\0qt  ").unwrap();
+        fs::write(dir.path().join("not-a-video.mp4"), b"\x89PNG\r\n\x1a\n").unwrap();
+        symlink(dir.path(), dir.path().join("loop")).unwrap();
+        let s = Scan::read(dir.path()).unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.files.iter().filter(|e| e.live).count(), 2);
+        assert_eq!(s.preview(false).unwrap().images, 2);
+        assert_eq!(s.directories, [PathBuf::from("empty")]);
+        assert_eq!(warning_limit(1_000_000_000), 5_500_000_000);
+    }
+}
