@@ -43,6 +43,17 @@ impl Tools {
             return Ok(Self { bin: packaged });
         }
         if cfg!(debug_assertions) {
+            let arch = match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                arch => arch,
+            };
+            let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("engines-{arch}"))
+                .join("bundle/bin");
+            if bin.is_dir() {
+                return Ok(Self { bin });
+            }
             for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
                 if Path::new(dir).join("ffmpeg").is_file() {
                     return Ok(Self { bin: dir.into() });
@@ -188,4 +199,44 @@ pub fn is_no_space(error: &anyhow::Error) -> bool {
         .chain()
         .filter_map(|e| e.downcast_ref::<io::Error>())
         .any(|e| e.raw_os_error() == Some(libc::ENOSPC))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancels_an_active_child_and_recognizes_encoder_disk_errors() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let tools = Tools {
+            bin: "/usr/bin".into(),
+        };
+        let control = Control::default();
+        let r = Runner {
+            tools: &tools,
+            control: &control,
+            volume: folder.path(),
+            progress: &|_| {},
+        };
+        let started = Instant::now();
+        thread::scope(|scope| -> Result<()> {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(150));
+                control.set(CANCEL);
+            });
+            let result = r.run(Command::new("/bin/sleep").arg("30"));
+            assert_eq!(result.unwrap_err().to_string(), "cancelled");
+            Ok(())
+        })?;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        control.set(RUN);
+        let error = r.run(
+            Command::new("/bin/sh").args(["-c", "echo 'No space left on device' >&2; exit 1"]),
+        );
+        assert_eq!(error.unwrap_err().to_string(), "lowDisk");
+        assert_eq!(control.get(), DISK);
+        assert!(is_no_space(
+            &io::Error::from_raw_os_error(libc::ENOSPC).into()
+        ));
+        Ok(())
+    }
 }

@@ -36,6 +36,7 @@
       "icons/icon.icns"
     ],
     "macOS": {
+      "signingIdentity": "-",
       "minimumSystemVersion": "13.0",
       "files": {
         "Resources/zh-Hans.lproj/InfoPlist.strings": "locales/zh-Hans.lproj/InfoPlist.strings",
