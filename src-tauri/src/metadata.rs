@@ -48,7 +48,7 @@ const STRUCTURAL: &[&str] = &[
     "PreviewImageStart",
 ];
 
-fn read(runner: &Runner, path: &Path, photoshop: bool) -> Result<Tags> {
+fn read(runner: &Runner, path: &Path, avif: bool) -> Result<Tags> {
     let mut command = runner.tools.command("exiftool");
     command.args([
         "-j",
@@ -79,8 +79,9 @@ fn read(runner: &Runner, path: &Path, photoshop: bool) -> Result<Tags> {
         "-Model",
         "-LocationInformation",
     ]);
-    if photoshop {
-        command.arg("-Photoshop:all");
+    if avif {
+        // ExifTool can expose a manifest's title through the unqualified -Title lookup.
+        command.args(["-Photoshop:all", "--JUMBF:all"]);
     }
     let data = runner.run(command.arg(path))?;
     let json: Vec<BTreeMap<String, Value>> = serde_json::from_slice(&data)?;
@@ -202,21 +203,6 @@ pub fn photo_protection(r: &Runner, source: &Path, kind: Kind) -> Result<Option<
     Ok(None)
 }
 
-pub fn has_content_credentials(runner: &Runner, source: &Path) -> Result<bool> {
-    // A C2PA manifest store has this JUMBF content-type UUID. Read every box,
-    // since ExifTool's default is to return only the last tag of the same name.
-    let types = runner.run(
-        runner
-            .tools
-            .command("exiftool")
-            .args(["-s3", "-a", "-n", "-JUMBF:JUMDType"])
-            .arg(source),
-    )?;
-    Ok(types
-        .split(|&byte| byte == b'\n')
-        .any(|line| line == b"6332706100110010800000aa00389b71"))
-}
-
 pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Result<()> {
     let avif = target.extension().is_some_and(|ext| ext == "avif");
     let mut source_tags = read(runner, source, avif)?;
@@ -253,7 +239,12 @@ pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Res
         if avif {
             // AVIF can carry legacy IPTC in its EXIF item. Copy the original XMP
             // packet as a block so a field-level rewrite doesn't change its history.
-            write.args(["-XMP", "-IFD0:IPTC-NAA<IPTC", "--IFD0:Orientation"]);
+            write.args([
+                "-XMP",
+                "-IFD0:IPTC-NAA<IPTC",
+                "--IFD0:Orientation",
+                "--JUMBF:all",
+            ]);
         }
         runner.run(write.arg(target))?;
         if !contains(&source_tags, &read(runner, target, avif)?) {

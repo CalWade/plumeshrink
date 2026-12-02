@@ -131,6 +131,7 @@ mod tests {
                 .args([
                     "-overwrite_original",
                     "-Artist=Plume QA",
+                    "-DateTimeOriginal=2026:01:02 03:04:05",
                     "-GPSLatitude=31.22",
                     "-GPSLatitudeRef=N",
                     "-GPSLongitude=121.47",
@@ -142,10 +143,39 @@ mod tests {
                     "-IPTC:Keywords+=Prototype",
                     "-Photoshop:GlobalAngle=135",
                     "-XMP-dc:Creator=XMP author",
+                    "-XMP-dc:Title=Photo title",
                     "-XMP-x:XMPToolkit=Original editing tool",
                 ])
                 .arg(&src),
         )?;
+        // Inject a minimal C2PA manifest store with a title as a JPEG APP11 segment.
+        let bytes = std::fs::read(&src)?;
+        let description = b"\0\0\0\x1ejumdc2pa\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71\x03c2pa\0";
+        let mut photo = bytes[..2].to_vec();
+        photo.extend_from_slice(b"\xff\xeb\0\x4eJP\0\x01\0\0\0\x01\0\0\0\x44jumb");
+        photo.extend_from_slice(description);
+        photo.extend_from_slice(b"\0\0\0\x1ecbor\xa1\x68dc:title\x6bSigned JPEG");
+        photo.extend_from_slice(&bytes[2..]);
+        std::fs::write(&src, &photo)?;
+        let jumbf_types = |path: &Path| {
+            runner.run(
+                tools
+                    .command("exiftool")
+                    .args(["-s3", "-a", "-n", "-JUMBF:JUMDType"])
+                    .arg(path),
+            )
+        };
+        assert!(String::from_utf8(jumbf_types(&src)?)?
+            .lines()
+            .any(|kind| kind == "6332706100110010800000aa00389b71"));
+        let claim_title = runner.run(
+            tools
+                .command("exiftool")
+                .args(["-s3", "-CBOR:Title"])
+                .arg(&src),
+        )?;
+        assert_eq!(String::from_utf8(claim_title)?.trim(), "Signed JPEG");
+
         let entry = &Scan::read(root.path(), &tools)?.files[0];
         for mode in [Mode::Archive, Mode::Everyday] {
             let work = tempfile::tempdir_in(root.path())?;
@@ -160,7 +190,7 @@ mod tests {
                     speed: Speed::Compact,
                 },
             )?;
-            let Decision::Candidate(output, _) = result else {
+            let Decision::Candidate(output, reason) = result else {
                 anyhow::bail!("expected encoded photo")
             };
             let artist = runner.run(
@@ -171,6 +201,12 @@ mod tests {
             )?;
             assert_eq!(String::from_utf8(artist)?.trim(), "Plume QA");
             if mode == Mode::Everyday {
+                assert_eq!(reason, "photo");
+                assert_eq!(
+                    output.extension().and_then(|ext| ext.to_str()),
+                    Some("avif")
+                );
+                assert!(jumbf_types(&output)?.is_empty());
                 let rendered = crate::native::image(&work.path().join("decoded.png"))
                     .context("decoded image")?;
                 assert_eq!((rendered.width, rendered.height), (256, 384));
@@ -181,7 +217,17 @@ mod tests {
                         .arg(&output),
                 )?;
                 assert_eq!(String::from_utf8(orientation)?.trim(), "1");
-                for tag in ["-IPTC:By-line", "-IPTC:Keywords", "-Photoshop:all", "-XMP"] {
+                for tag in [
+                    "-EXIF:DateTimeOriginal",
+                    "-GPS:GPSLatitude",
+                    "-GPS:GPSLongitude",
+                    "-GPS:GPSLatitudeRef",
+                    "-GPS:GPSLongitudeRef",
+                    "-IPTC:By-line",
+                    "-IPTC:Keywords",
+                    "-Photoshop:all",
+                    "-XMP",
+                ] {
                     let field = |path: &Path| {
                         runner.run(tools.command("exiftool").args(["-b", tag]).arg(path))
                     };
@@ -190,34 +236,17 @@ mod tests {
                     assert_eq!(field(&output)?, original, "{tag}");
                 }
                 let info = runner.run(tools.command("avifdec").arg("--info").arg(&output))?;
-                assert!(String::from_utf8(info)?.contains("10"));
+                assert!(String::from_utf8(info)?.lines().any(|line| line
+                    .split_once(':')
+                    .is_some_and(
+                        |(key, value)| key.trim() == "* Bit Depth" && value.trim() == "10"
+                    )));
             } else {
-                assert_eq!(
-                    std::fs::read(&src)?,
-                    std::fs::read(work.path().join("restored.jpg"))?
-                );
+                assert_eq!(reason, "lossless");
+                assert_eq!(output.extension().and_then(|ext| ext.to_str()), Some("jxl"));
+                assert_eq!(std::fs::read(work.path().join("restored.jpg"))?, photo);
             }
         }
-        // A minimal JUMBF manifest store with no CBOR title. An ordinary AVIF
-        // rewrite could pass a title-based check while discarding the manifest.
-        let bytes = std::fs::read(&src)?;
-        let description = b"\0\0\0\x1ejumdc2pa\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71\x03c2pa\0";
-        let mut photo = bytes[..2].to_vec();
-        photo.extend_from_slice(b"\xff\xeb\0\x30JP\0\x01\0\0\0\x01\0\0\0\x26jumb");
-        photo.extend_from_slice(description);
-        photo.extend_from_slice(&bytes[2..]);
-        std::fs::write(&src, &photo)?;
-        let work = tempfile::tempdir()?;
-        let options = Options {
-            mode: Mode::Everyday,
-            output: Output::Mirror,
-            speed: Speed::Compact,
-        };
-        assert!(matches!(
-            encode(&runner, entry, &src, work.path(), options)?,
-            Decision::Candidate(_, "credentialsJpeg")
-        ));
-        assert_eq!(std::fs::read(work.path().join("restored.jpg"))?, photo);
         Ok(())
     }
     #[test]

@@ -185,7 +185,7 @@ fn avif_encoder(r: &Runner, preference: Speed, kind: Kind, orientation: u64) -> 
     cmd
 }
 
-fn repack_jpeg(r: &Runner, source: &Path, stage: &Path, reason: &'static str) -> Result<Decision> {
+fn repack_jpeg(r: &Runner, source: &Path, stage: &Path) -> Result<Decision> {
     let target = stage.join("encoded.jxl");
     (r.progress)(FileProgress::Encoding { fraction: None });
     r.run(r.tools.command("cjxl").arg(source).arg(&target).args([
@@ -197,8 +197,7 @@ fn repack_jpeg(r: &Runner, source: &Path, stage: &Path, reason: &'static str) ->
     ]))
     .context("quality")?;
     (r.progress)(FileProgress::Checking);
-    // The reconstruction includes every original JPEG segment, even private
-    // metadata that ExifTool cannot expose on the JXL container itself.
+    // Reconstruct the entire JPEG, including embedded C2PA manifests.
     let restored = stage.join("restored.jpg");
     r.run(
         r.tools
@@ -212,7 +211,7 @@ fn repack_jpeg(r: &Runner, source: &Path, stage: &Path, reason: &'static str) ->
         bail!("quality");
     }
     File::open(&target)?.sync_all()?;
-    Ok(Decision::Candidate(target, reason))
+    Ok(Decision::Candidate(target, "lossless"))
 }
 
 pub fn encode(
@@ -259,16 +258,8 @@ pub fn encode(
     if info.frames > 1 && (!animation || archive) {
         return Ok(Keep("multiFrame"));
     }
-    if entry.kind == Kind::Jpeg {
-        if archive {
-            return repack_jpeg(r, &alias, stage, "lossless");
-        }
-        if metadata::has_content_credentials(r, source).context("metadata")? {
-            if entry.live {
-                return Ok(Keep("livePhoto"));
-            }
-            return repack_jpeg(r, &alias, stage, "credentialsJpeg");
-        }
+    if archive && entry.kind == Kind::Jpeg {
+        return repack_jpeg(r, &alias, stage);
     }
     let jxl = archive || (!animation && info.alpha);
     let target = stage.join(if jxl { "encoded.jxl" } else { "encoded.avif" });
