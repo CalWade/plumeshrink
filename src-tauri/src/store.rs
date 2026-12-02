@@ -3,7 +3,7 @@ use crate::{
     model::{worthwhile, Options, Output, Row, Status},
     native,
     process::{is_no_space, Runner, DISK},
-    scan::{path_key, Entry, Kind, Scan, Stamp},
+    scan::{in_photos_library, path_key, Entry, Kind, Scan, Stamp},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -186,10 +186,15 @@ impl Store {
         self.check_roots()?;
         if self.manifest.options.output == Output::Mirror {
             for path in &self.manifest.scan.directories {
-                safe_dir(&self.manifest.output, path, true)?;
+                if !self.protected_library(path) {
+                    safe_dir(&self.manifest.output, path, true)?;
+                }
             }
         }
         Ok(())
+    }
+    fn protected_library(&self, relative: &Path) -> bool {
+        in_photos_library(relative) || in_photos_library(&self.manifest.scan.root)
     }
     pub fn rows(&self) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
@@ -210,6 +215,16 @@ impl Store {
                 continue;
             }
             let pending: Pending = load(&path)?;
+            // A job created before library protection may have staged work
+            // inside a package. Leave those files alone when resuming it.
+            if pending
+                .row
+                .file
+                .parent()
+                .is_some_and(|parent| self.protected_library(parent))
+            {
+                continue;
+            }
             let done = self
                 .dir
                 .join("done")
@@ -224,6 +239,9 @@ impl Store {
         for parent in std::iter::once(Path::new(""))
             .chain(self.manifest.scan.directories.iter().map(PathBuf::as_path))
         {
+            if self.protected_library(parent) {
+                continue;
+            }
             let folder = self.manifest.output.join(parent);
             if safe_dir(&self.manifest.output, parent, false).is_err() {
                 continue;
@@ -393,13 +411,6 @@ impl Store {
     pub fn run_file(&self, i: usize, r: &Runner) -> Result<Row> {
         let m = &self.manifest;
         let e = &m.scan.files[i];
-        self.paths(e)?;
-        let pending = self.pending(i);
-        if pending.try_exists()? {
-            let _lock = self.publish_lock.lock().unwrap();
-            return self.replay(&load(&pending)?);
-        }
-        let source = m.scan.root.join(&e.path);
         let row = |status, reason: &str, result, after| Row {
             index: i,
             file: e.path.clone(),
@@ -409,6 +420,22 @@ impl Store {
             after,
             result,
         };
+        if e.kind == Kind::PhotosLibrary
+            || e.path
+                .parent()
+                .is_some_and(|parent| self.protected_library(parent))
+        {
+            let result = row(Status::Skipped, "photosLibrary", None, e.size());
+            self.record(&result)?;
+            return Ok(result);
+        }
+        self.paths(e)?;
+        let pending = self.pending(i);
+        if pending.try_exists()? {
+            let _lock = self.publish_lock.lock().unwrap();
+            return self.replay(&load(&pending)?);
+        }
+        let source = m.scan.root.join(&e.path);
         if e.stamp.is_none() || matches!(e.kind, Kind::Link | Kind::Unreadable) {
             let result = row(
                 Status::Skipped,
@@ -456,6 +483,8 @@ impl Store {
         };
         let encoded = if !writable || locked {
             Ok(Decision::Skip("locked"))
+        } else if e.live && !m.scan.live_verified {
+            Ok(Decision::Keep("unverifiedLivePhoto"))
         } else {
             media::encode(r, e, &source, &stage.path, m.options)
         };
@@ -597,7 +626,7 @@ mod tests {
         process::{Control, Tools},
     };
     #[test]
-    fn mirror_retains_collision_sidecars_empty_dirs_and_original_identity() -> Result<()> {
+    fn mirror_retains_sidecars_and_empty_dirs_and_skips_photo_libraries() -> Result<()> {
         let base = tempfile::tempdir()?;
         let root = base.path().join("photos");
         fs::create_dir_all(root.join("trips/empty"))?;
@@ -634,6 +663,9 @@ mod tests {
         )?;
         fs::write(root.join("trips/a.avif"), "existing")?;
         fs::write(root.join("trips/raw.xmp"), "sidecar")?;
+        let library = Path::new("trips/Photos.photoslibrary");
+        fs::create_dir_all(root.join(library).join("originals"))?;
+        fs::copy(&jpg, root.join(library).join("originals/a.jpg"))?;
         let locked = root.join("trips/locked.png");
         fs::write(&locked, b"read-only original")?;
         use std::os::unix::fs::PermissionsExt;
@@ -658,7 +690,7 @@ mod tests {
         let base_data = base.path().join("appdata");
         let store = Store::create(
             &base_data,
-            Scan::read(&root)?,
+            Scan::read(&root, &tools)?,
             Options {
                 mode: Mode::Everyday,
                 speed: Speed::Compact,
@@ -673,6 +705,11 @@ mod tests {
         assert!(out.join("trips/empty").is_dir());
         assert_eq!(fs::read(out.join("trips/a.avif"))?, b"existing");
         assert_eq!(fs::read(out.join("trips/raw.xmp"))?, b"sidecar");
+        assert!(!out.join(library).exists());
+        assert_eq!(
+            fs::read(root.join(library).join("originals/a.jpg"))?,
+            fs::read(&jpg)?
+        );
         assert!(out.join("trips/a (1).avif").is_file());
         assert_eq!(Stamp::read(&jpg)?, stamp);
         let rows = Store::active(&base_data)?.unwrap().rows()?;
@@ -708,13 +745,18 @@ mod tests {
         assert!(rows
             .iter()
             .any(|r| r.status == Status::Skipped && r.reason == "locked"));
-        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().any(|r| r.file == library
+            && r.status == Status::Skipped
+            && r.result.is_none()
+            && r.reason == "photosLibrary"));
+        assert_eq!(rows.len(), 5);
         assert!(fs::read_dir(store.dir.join("pending"))?.next().is_none());
         Ok(())
     }
 
     #[test]
     fn recovers_publish_before_and_after_exchange_and_rolls_back_failed_trash() -> Result<()> {
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
         for swap in [false, true] {
             for published in [false, true] {
                 for trash_fails in [false, true] {
@@ -726,7 +768,7 @@ mod tests {
                     fs::write(&src, b"the original bytes")?;
                     let store = Store::create(
                         &temp.path().join("data"),
-                        Scan::read(&root)?,
+                        Scan::read(&root, &tools)?,
                         Options {
                             mode: Mode::Archive,
                             output: Output::InPlace,
@@ -789,13 +831,14 @@ mod tests {
 
     #[test]
     fn an_unrelated_new_destination_survives_pending_recovery() -> Result<()> {
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
         let temp = tempfile::tempdir()?;
         let source = temp.path().join("photos");
         fs::create_dir(&source)?;
         fs::write(source.join("pic.png"), b"original")?;
         let store = Store::create(
             &temp.path().join("data"),
-            Scan::read(&source)?,
+            Scan::read(&source, &tools)?,
             Options {
                 mode: Mode::Archive,
                 speed: Speed::Compact,

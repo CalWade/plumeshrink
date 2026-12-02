@@ -411,7 +411,7 @@ mod codec_tests {
                 ])
                 .arg(&src),
         )?;
-        let entry = &Scan::read(root.path())?.files[0];
+        let entry = &Scan::read(root.path(), &tools)?.files[0];
         for (mode, speed, codec) in [
             (Mode::Archive, Speed::Compact, "ffv1"),
             (Mode::Everyday, Speed::Compact, "av1"),

@@ -206,7 +206,7 @@ impl Manager {
             s.scan_id = id.clone();
             s.scan = None;
         }
-        let scan = Scan::read(&path)?;
+        let scan = Scan::read(&path, &self.tools)?;
         let preview = scan.preview(in_place)?;
         let mut s = self.state.lock().unwrap();
         ensure!(s.scan_id == id, "scanChanged");

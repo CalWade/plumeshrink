@@ -1,8 +1,8 @@
-use crate::native;
+use crate::{metadata, native, process::Tools};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs,
     io::Read,
     os::unix::fs::MetadataExt,
@@ -33,6 +33,7 @@ pub enum Kind {
     Image,
     Video,
     Other,
+    PhotosLibrary,
     Suspect,
     Unreadable,
     Link,
@@ -102,6 +103,8 @@ pub struct Scan {
     pub root: PathBuf,
     pub files: Vec<Entry>,
     pub directories: Vec<PathBuf>,
+    #[serde(default)]
+    pub live_verified: bool,
 }
 
 #[derive(Serialize)]
@@ -127,6 +130,18 @@ pub fn ext(path: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase()
+}
+
+fn photos_library(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("photoslibrary"))
+        || path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".photoslibrary"))
+}
+
+pub fn in_photos_library(path: &Path) -> bool {
+    path.ancestors().any(photos_library)
 }
 
 fn kind(path: &Path) -> std::io::Result<Kind> {
@@ -218,21 +233,24 @@ fn kind(path: &Path) -> std::io::Result<Kind> {
 }
 
 impl Scan {
-    pub fn read(input: &Path) -> Result<Self> {
+    pub fn read(input: &Path, tools: &Tools) -> Result<Self> {
         let root = input.canonicalize().context("folderAccess")?;
         if !root.is_dir() || root.parent().is_none() {
             bail!("selectFolder")
         }
+        if in_photos_library(&root) {
+            bail!("photosLibraryFolder");
+        }
         fs::read_dir(&root).context("folderAccess")?;
         let mut files = Vec::new();
         let mut directories = Vec::new();
-        let mut live_images = HashSet::new();
-        let mut live_movies = HashSet::new();
-        for item in WalkDir::new(&root)
+        let mut candidates: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut walker = WalkDir::new(&root)
             .min_depth(1)
             .follow_links(false)
             .sort_by_file_name()
-        {
+            .into_iter();
+        while let Some(item) = walker.next() {
             let (path, error) = match item {
                 Ok(item) => (item.into_path(), false),
                 Err(error) => (
@@ -246,7 +264,17 @@ impl Scan {
             let relative = path.strip_prefix(&root)?.to_owned();
             let meta = fs::symlink_metadata(&path).ok();
             if !error && meta.as_ref().is_some_and(|m| m.is_dir()) {
-                directories.push(relative);
+                if photos_library(&relative) {
+                    walker.skip_current_dir();
+                    files.push(Entry {
+                        path: relative,
+                        kind: Kind::PhotosLibrary,
+                        stamp: None,
+                        live: false,
+                    });
+                } else {
+                    directories.push(relative);
+                }
                 continue;
             }
             let k = match &meta {
@@ -254,12 +282,12 @@ impl Scan {
                 Some(m) if !error && m.is_file() => kind(&path).unwrap_or(Kind::Unreadable),
                 _ => Kind::Unreadable,
             };
-            let stem = path_key(&relative.with_extension(""));
-            if matches!(k, Kind::Jpeg | Kind::Heic) {
-                live_images.insert(stem.clone());
-            }
-            if k == Kind::Video && ext(&relative) == "mov" {
-                live_movies.insert(stem);
+            if matches!(k, Kind::Jpeg | Kind::Heic) || (k == Kind::Video && ext(&relative) == "mov")
+            {
+                candidates
+                    .entry(path_key(&relative.with_extension("")))
+                    .or_default()
+                    .push(files.len());
             }
             files.push(Entry {
                 path: relative,
@@ -268,18 +296,12 @@ impl Scan {
                 live: false,
             });
         }
-        for entry in &mut files {
-            let stem = path_key(&entry.path.with_extension(""));
-            entry.live = (matches!(entry.kind, Kind::Heic | Kind::Jpeg)
-                && live_movies.contains(&stem))
-                || (entry.kind == Kind::Video
-                    && ext(&entry.path) == "mov"
-                    && live_images.contains(&stem));
-        }
+        verify_live_pairs(&root, tools, &mut files, candidates).context("livePhotoScan")?;
         Ok(Self {
             root,
             files,
             directories,
+            live_verified: true,
         })
     }
 
@@ -306,23 +328,78 @@ impl Scan {
     }
 }
 
+fn verify_live_pairs(
+    root: &Path,
+    tools: &Tools,
+    files: &mut [Entry],
+    mut candidates: HashMap<String, Vec<usize>>,
+) -> Result<()> {
+    candidates.retain(|_, group| {
+        group.iter().any(|&i| files[i].kind == Kind::Video)
+            && group.iter().any(|&i| files[i].kind != Kind::Video)
+    });
+    let paths: Vec<_> = candidates
+        .values()
+        .flatten()
+        .map(|&i| root.join(&files[i].path))
+        .collect();
+    let tags = metadata::live_identifiers(tools, &paths)?;
+    for group in candidates.values() {
+        let identifiers: Vec<_> = group
+            .iter()
+            .filter_map(|&i| {
+                let video = files[i].kind == Kind::Video;
+                let key = if video {
+                    "Keys:ContentIdentifier"
+                } else {
+                    "Apple:ContentIdentifier"
+                };
+                let path = root.join(&files[i].path);
+                let value = tags.get(path.to_str()?)?[key].as_str()?.trim();
+                (!value.is_empty()).then(|| {
+                    let id = uuid::Uuid::parse_str(value)
+                        .map_or_else(|_| value.to_owned(), |id| id.to_string());
+                    (i, video, id)
+                })
+            })
+            .collect();
+        for (i, video, id) in &identifiers {
+            files[*i].live = identifiers
+                .iter()
+                .any(|(_, other_video, other_id)| video != other_video && id == other_id);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     #[test]
-    fn finds_real_content_pairs_and_does_not_follow_links() {
+    fn detects_content_and_skips_the_contents_of_photo_libraries() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("empty")).unwrap();
         fs::write(dir.path().join("p.jpg"), b"\xff\xd8\xff\xe0").unwrap();
         fs::write(dir.path().join("p.mov"), b"\0\0\0\x14ftypqt  \0\0\0\0qt  ").unwrap();
         fs::write(dir.path().join("not-a-video.mp4"), b"\x89PNG\r\n\x1a\n").unwrap();
         symlink(dir.path(), dir.path().join("loop")).unwrap();
-        let s = Scan::read(dir.path()).unwrap();
-        assert_eq!(s.files.len(), 4);
-        assert_eq!(s.files.iter().filter(|e| e.live).count(), 2);
+        let library = dir.path().join("Photos.PhotosLibrary");
+        fs::create_dir_all(library.join("originals"))?;
+        fs::write(library.join("originals/p.jpg"), b"\xff\xd8\xff\xe0")?;
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
+        let s = Scan::read(dir.path(), &tools)?;
+        assert_eq!(s.files.len(), 5);
+        assert!(s.files.iter().all(|entry| !entry.live));
+        assert!(s
+            .files
+            .iter()
+            .any(|entry| entry.kind == Kind::PhotosLibrary));
+        assert!(Scan::read(&library, &tools).is_err());
+        assert!(Scan::read(&library.join("originals"), &tools).is_err());
         assert_eq!(s.preview(false).unwrap().images, 2);
         assert_eq!(s.directories, [PathBuf::from("empty")]);
         assert_eq!(warning_limit(1_000_000_000), 5_500_000_000);
+        Ok(())
     }
 }

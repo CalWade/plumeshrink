@@ -143,7 +143,7 @@ mod tests {
                 ])
                 .arg(&src),
         )?;
-        let entry = &Scan::read(root.path())?.files[0];
+        let entry = &Scan::read(root.path(), &tools)?.files[0];
         for mode in [Mode::Archive, Mode::Everyday] {
             let work = tempfile::tempdir_in(root.path())?;
             let result = encode(
@@ -210,6 +210,7 @@ mod tests {
     #[test]
     fn protects_photoshop_documents_and_identifies_truncated_cached_copies() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
         let path = dir.path().join("drawing.cache");
         for version in [1_u16, 2] {
             let mut data = b"8BPS".to_vec();
@@ -222,7 +223,10 @@ mod tests {
             data.resize(layer_offset + width, 0); // no layers, one RGB pixel
             data.extend_from_slice(b"\0\0\xff\x80\0");
             std::fs::write(&path, &data)?;
-            assert_eq!(Scan::read(dir.path())?.files[0].kind, Kind::Photoshop);
+            assert_eq!(
+                Scan::read(dir.path(), &tools)?.files[0].kind,
+                Kind::Photoshop
+            );
             assert!(matches!(
                 photoshop_document(&path)?,
                 Some(Decision::Keep("photoshop"))
@@ -258,8 +262,8 @@ mod tests {
             volume: temp.path(),
             progress: &|_| {},
         };
-        let photo = root.join("IMG_0042.jpg");
-        let movie = root.join("IMG_0042.mov");
+        let photo = root.join("旅行 0042.jpg");
+        let movie = root.join("旅行 0042.mov");
         r.run(
             tools
                 .command("ffmpeg")
@@ -307,7 +311,7 @@ mod tests {
                 .arg(&movie),
         )?;
         for mode in [Mode::Archive, Mode::Everyday] {
-            let scan = Scan::read(&root)?;
+            let scan = Scan::read(&root, &tools)?;
             assert!(scan.files.iter().all(|e| e.live));
             let store = Store::create(
                 &temp.path().join("state"),
@@ -342,6 +346,19 @@ mod tests {
                 assert_eq!(String::from_utf8(found)?.trim(), id);
             }
         }
+        r.run(
+            tools
+                .command("exiftool")
+                .args([
+                    "-overwrite_original",
+                    "-Keys:ContentIdentifier=62CE28C5-2B0C-4C0A-9BFF-73A616BC9B99",
+                ])
+                .arg(&movie),
+        )?;
+        assert!(Scan::read(&root, &tools)?
+            .files
+            .iter()
+            .all(|entry| !entry.live));
         Ok(())
     }
 
@@ -379,7 +396,7 @@ mod tests {
                 ])
                 .arg(&src),
         )?;
-        let entry = &Scan::read(folder.path())?.files[0];
+        let entry = &Scan::read(folder.path(), &tools)?.files[0];
         let stage = tempfile::tempdir_in(folder.path())?;
         let result = encode(
             &runner,
@@ -448,7 +465,7 @@ mod tests {
                     .arg(inputs.join(format!("image.{kind}"))),
             )?;
         }
-        for entry in Scan::read(&inputs)?.files {
+        for entry in Scan::read(&inputs, &tools)?.files {
             let src = inputs.join(&entry.path);
             for mode in if entry.kind == Kind::Png {
                 &[Mode::Archive, Mode::Everyday][..]

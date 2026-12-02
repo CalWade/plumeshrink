@@ -95,7 +95,7 @@
 
 - 使用 `ffprobe`、ExifTool 或 macOS ImageIO 识别真实编码与内容，防止伪装扩展名触发错误路由。例如 `.jpg` 文件内容实际为 PNG，或 `.mp4` 容器中实际为 AV1 或 HEVC。
 - 提取 Alpha 透明通道、动图帧数（GIF、APNG、动态 WebP）、色彩空间与 HDR 标记（sRGB、Display P3、HDR10、Dolby Vision、HLG），以及视频码率和分辨率。
-- 在同一目录中查找主文件名完全一致的 `.heic` 或 `.jpg` 图片与 `.mov` 视频，作为 Live Photo 候选配对。
+- 在同一目录中用主文件名筛选 Live Photo 候选。仅当 JPEG 或 HEIC 静态图与 MOV 的内容标识符一致时，按实况照片处理。
 
 ### 3.2 原片保险箱（真无损）
 
@@ -146,6 +146,7 @@ JPEG 写入 AVIF 时，将 Photoshop 图像资源块完整复制到 EXIF 的 Pho
 - **Photoshop 工程**。按文件头识别 PSD 和 PSB，保留原件及可编辑图层。若文件声明的数据区超出实际文件长度，保留已有内容，报告提示重新取得完整原件。这也适用于扩展名为 `.larkcache` 的本地缓存。
 
 - **非媒体文件**。在默认的 `_已压缩` 新目录模式下，将 `.txt`、`.pdf`、`.xmp`（如 Lightroom 调色数据）等复制到对应子目录，保留原有结构与工程依赖。
+- **照片图库**。扫描时整个跳过 `.photoslibrary` 文档包。可以用 macOS「照片」导出需要压缩的文件，再选择导出的目录。
 - **Live Photo**。在「原片保险箱」模式下，配对的图片和视频均原样保留。在「日常省空间」模式下，两份输出保持严格相同的主文件名，完整继承 Content Identifier。
 
 ## 5. 异常边界与磁盘空间保护

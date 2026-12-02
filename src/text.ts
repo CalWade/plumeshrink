@@ -36,6 +36,10 @@ export const labels: Record<string, string> = {
     "Photoshop 工程文件不完整，已保留现有文件。请从来源重新下载完整原件。",
     "The Photoshop document is incomplete. Kept the available file. Download the full original from its source.",
   ),
+  photosLibrary: t(
+    "已跳过整个照片图库。可在「照片」中导出要压缩的文件。",
+    "Skipped the entire Photos library. Export the files you want to compress from Photos.",
+  ),
   modern: t(
     "原图已采用紧凑格式，已原样保留。",
     "The image already uses a compact format.",
@@ -43,6 +47,10 @@ export const labels: Record<string, string> = {
   livePhoto: t(
     "保留原件以维持实况照片配对。",
     "Kept the original to preserve its Live Photo pairing.",
+  ),
+  unverifiedLivePhoto: t(
+    "旧任务中的实况照片配对尚未核实，已保留原件。",
+    "Kept the original because its Live Photo pairing was recorded before verification was available.",
   ),
   auxiliary: t(
     "保留原图中的景深或高光信息。",
@@ -142,6 +150,14 @@ export function message(err: unknown) {
   const value = String(err);
   const errors: Record<string, string> = {
     selectFolder: t("请选择一个文件夹。", "Choose a folder to continue."),
+    photosLibraryFolder: t(
+      "请先在「照片」中导出要压缩的文件，再选择导出的文件夹。",
+      "Export the files from Photos, then select the export folder.",
+    ),
+    livePhotoScan: t(
+      "无法核对实况照片的配对信息，请重新扫描。",
+      "Could not check Live Photo pairing. Scan the folder again.",
+    ),
     scanChanged: t("文件夹已变化，请重新选择。", "Select the folder again."),
     folderAccess: t(
       "无法读取此文件夹，请检查访问权限。",

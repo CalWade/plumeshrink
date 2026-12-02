@@ -1,4 +1,7 @@
-use crate::{adobe::Resources, process::Runner};
+use crate::{
+    adobe::Resources,
+    process::{Runner, Tools},
+};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
@@ -116,6 +119,34 @@ fn contains(source: &Tags, target: &Tags) -> bool {
             .get(key)
             .is_some_and(|found| values.iter().all(|v| found.contains(v)))
     })
+}
+
+pub fn live_identifiers(
+    tools: &Tools,
+    paths: &[std::path::PathBuf],
+) -> Result<BTreeMap<String, Value>> {
+    let mut identifiers = BTreeMap::new();
+    for batch in paths.chunks(64) {
+        let output = tools
+            .command("exiftool")
+            .args([
+                "-fast",
+                "-j",
+                "-G1",
+                "-Apple:ContentIdentifier",
+                "-Keys:ContentIdentifier",
+            ])
+            .args(batch)
+            .output()?;
+        // ExifTool can return status 1 for a single unreadable candidate and
+        // still report the other files in the batch.
+        for fields in serde_json::from_slice::<Vec<Value>>(&output.stdout)? {
+            if let Some(file) = fields["SourceFile"].as_str() {
+                identifiers.insert(file.to_owned(), fields);
+            }
+        }
+    }
+    Ok(identifiers)
 }
 
 pub fn has_content_credentials(runner: &Runner, source: &Path) -> Result<bool> {
