@@ -6,11 +6,13 @@ import {
   ArrowRight,
   ChevronLeft,
   ChevronRight,
+  Eye,
   FolderOpen,
   Search,
 } from "@lucide/vue";
 import { formatNumber, labels, size, t, time } from "./text";
 import type { Row, Snapshot, Status } from "./types";
+import CompareDialog from "./CompareDialog.vue";
 
 const props = defineProps<{ job: Snapshot; rows: Row[] }>();
 defineEmits<{ home: []; export: []; reveal: [] }>();
@@ -37,6 +39,24 @@ const percent = computed(() =>
     ? Math.round((1000 * props.job.saved) / props.job.processed) / 10
     : 0,
 );
+const comparable = (row: Row) => row.status === "compressed" && Boolean(row.result);
+const canCompare = computed(() => props.rows.some(comparable));
+const samples = ref<Row[]>([]);
+const isPhoto = (row: Row) => /\.(avif|jxl)$/i.test(row.result ?? "");
+function compare(preferred?: Row) {
+  const ranked = props.rows.filter(comparable).sort(
+    (a, b) => a.after / a.before - b.after / b.before,
+  );
+  const bestPhotos = ranked.filter(isPhoto);
+  const pool = (bestPhotos.length ? bestPhotos : ranked).slice(0, 10);
+  const selected = preferred ? [preferred] : [];
+  const candidates = pool.filter((row) => row.index !== preferred?.index);
+  while (selected.length < (preferred ? 5 : 4) && candidates.length) {
+    const i = Math.floor(Math.random() * candidates.length);
+    selected.push(candidates.splice(i, 1)[0]!);
+  }
+  samples.value = selected;
+}
 </script>
 <template>
   <section class="intro">
@@ -81,6 +101,9 @@ const percent = computed(() =>
     </button>
     <button class="secondary" @click="$emit('export')">
       <ArrowDownToLine :size="16" />{{ t("导出明细 CSV", "Export CSV") }}
+    </button>
+    <button v-if="canCompare" class="secondary" @click="compare()">
+      <Eye :size="16" />{{ t("画质抽检", "Review quality") }}
     </button>
     <button class="text-button" @click="$emit('home')">
       <ArrowLeft :size="14" />{{ t("继续整理", "Start another") }}
@@ -139,7 +162,12 @@ const percent = computed(() =>
               }}%)</small
             >
           </td>
-          <td>{{ labels[row.reason] ?? row.reason }}</td>
+          <td>
+            {{ labels[row.reason] ?? row.reason }}
+            <button v-if="comparable(row)" class="text-button compare-row" @click="compare(row)">
+              <Eye :size="14" />{{ t("对比", "Compare") }}
+            </button>
+          </td>
         </tr>
       </tbody>
     </table>
@@ -165,4 +193,9 @@ const percent = computed(() =>
       <ChevronRight :size="14" />
     </button>
   </div>
+  <CompareDialog v-if="samples.length" :samples="samples" @close="samples = []" />
 </template>
+
+<style scoped>
+.compare-row { display: flex; margin-top: 5px; width: fit-content; padding: 3px 0; font-size: 12px; }
+</style>
