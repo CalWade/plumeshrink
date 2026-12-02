@@ -28,8 +28,9 @@ int plume_image(const char *path, char *type, size_t size, uint64_t *values) {
         values[3] = [props[(__bridge id)kCGImagePropertyHasAlpha] boolValue];
         values[4] = [props[(__bridge id)kCGImagePropertyDepth] unsignedLongLongValue];
         values[6] = [props[(__bridge id)kCGImagePropertyOrientation] unsignedLongLongValue];
-        values[7] = [props[(__bridge id)kCGImagePropertyColorModel]
-            isEqualToString:(__bridge NSString *)kCGImagePropertyColorModelCMYK];
+        NSString *colorModel = props[(__bridge id)kCGImagePropertyColorModel];
+        values[7] = [colorModel isEqualToString:(__bridge NSString *)kCGImagePropertyColorModelCMYK];
+        values[8] = [colorModel isEqualToString:(__bridge NSString *)kCGImagePropertyColorModelGray];
         NSDictionary *global = CFBridgingRelease(CGImageSourceCopyProperties(source, NULL));
         values[5] = 0;
         for (NSString *container in @[@"{GIF}", @"{PNG}", @"{WebP}", @"{HEICS}"]) {

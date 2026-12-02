@@ -222,21 +222,21 @@ onUnmounted(() => {
               </select>
             </label>
             <label v-if="options.mode === 'everyday'"
-              ><b>{{ t("视频处理", "Video preference") }}</b>
+              ><b>{{ t("压缩倾向", "Compression preference") }}</b>
               <select v-model="options.speed">
                 <option value="compact">
                   {{
                     t(
-                      "极限省空间，适合夜间整理",
-                      "Smallest size · takes longer",
+                      "极限省空间，精细编码",
+                      "Maximum compression · takes longer",
                     )
                   }}
                 </option>
                 <option value="fast">
                   {{
                     t(
-                      "极速省电，体积略大",
-                      "Fast and efficient · slightly larger",
+                      "极速省电，优先处理速度",
+                      "Fast and efficient · prioritizes speed",
                     )
                   }}
                 </option>

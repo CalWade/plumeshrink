@@ -1,7 +1,7 @@
 use crate::{
     media::Decision,
     metadata,
-    model::{FileProgress, Mode, Options},
+    model::{FileProgress, Mode, Options, Speed},
     native,
     process::Runner,
     scan::{Entry, Kind},
@@ -155,9 +155,15 @@ fn input_file(source: &Path, stage: &Path, kind: Kind) -> Result<PathBuf> {
     Ok(alias)
 }
 
-fn avif_encoder(r: &Runner, orientation: u64) -> Command {
+fn avif_encoder(r: &Runner, preference: Speed, kind: Kind, orientation: u64) -> Command {
+    let (speed, quality) = match (preference, kind) {
+        (Speed::Compact, _) => ("3", "70"),
+        // At speed 6, q68 falls below the JPEG regression threshold.
+        (Speed::Fast, Kind::Jpeg) => ("6", "70"),
+        (Speed::Fast, _) => ("6", "68"),
+    };
     let mut cmd = r.tools.command("avifenc");
-    cmd.args(["-j", "1", "-s", "4", "-q", "68", "-d", "10"]);
+    cmd.args(["-j", "1", "-s", speed, "-q", quality, "-d", "10"]);
     // libavif imports the JPEG orientation automatically. Supply the same
     // transform for PNG input, whose EXIF orientation libavif ignores.
     let transform: &[&str] = match orientation {
@@ -267,7 +273,7 @@ pub fn encode(
         count => count.to_string(),
     };
     if animation {
-        let mut cmd = avif_encoder(r, info.orientation);
+        let mut cmd = avif_encoder(r, options.speed, entry.kind, info.orientation);
         cmd.args(["--timescale", "1000", "--repetition-count", &repetitions]);
         for index in 0..info.frames {
             r.check()?;
@@ -305,7 +311,12 @@ pub fn encode(
                 "--compress_boxes=0",
             ]))?;
         } else {
-            r.run(avif_encoder(r, info.orientation).arg(input).arg(&target))?;
+            let mut cmd = avif_encoder(r, options.speed, entry.kind, info.orientation);
+            if entry.kind == Kind::Png && !info.grayscale {
+                // Keep full chroma for opaque PNG graphics and screenshots.
+                cmd.args(["-y", "444"]);
+            }
+            r.run(cmd.arg(input).arg(&target))?;
         }
     }
     (r.progress)(FileProgress::Checking);

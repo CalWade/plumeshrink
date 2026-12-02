@@ -147,37 +147,71 @@ mod tests {
             )),
             &photo,
         )?;
+        let screenshot = inputs.join("opaque-graphics.png");
+        let monochrome = inputs.join("monochrome-graphics.png");
         let alpha = inputs.join("transparent-graphics.png");
         let mut below_threshold = Vec::new();
-        runner.run(
-            tools
-                .command("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc=size=768x512:rate=1",
-                    "-vf",
-                    "format=rgba,colorchannelmixer=aa=0.65",
-                    "-frames:v",
-                    "1",
-                ])
-                .arg(&alpha),
-        )?;
-        for source in [&photo, &alpha] {
-            let stage = tempfile::tempdir_in(scratch.path())?;
-            let output =
-                encode(&runner, source, stage.path(), Speed::Compact)?.context("image output")?;
-            let reference = stage.path().join("quality-original.png");
-            let compressed = stage.path().join("quality-output.png");
-            render_image(&runner, source, &reference, false)?;
-            render_image(&runner, &output, &compressed, false)?;
-            let score = image_score(&reference, &compressed)?;
-            println!("{} SSIMULACRA 2 {score:.2}", source.display());
-            if score < 82.0 {
-                below_threshold.push(format!("{} SSIMULACRA 2 {score:.2} < 82", source.display()));
+        for (source, filter) in [
+            (&screenshot, "format=rgb24"),
+            (&monochrome, "format=gray"),
+            (&alpha, "format=rgba,colorchannelmixer=aa=0.65"),
+        ] {
+            runner.run(
+                tools
+                    .command("ffmpeg")
+                    .args([
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc=size=768x512:rate=1",
+                        "-vf",
+                        filter,
+                        "-frames:v",
+                        "1",
+                    ])
+                    .arg(source),
+            )?;
+        }
+        for (source, profiles, chroma) in [
+            (&photo, &[Speed::Compact, Speed::Fast][..], None),
+            (
+                &screenshot,
+                &[Speed::Compact, Speed::Fast][..],
+                Some("YUV444"),
+            ),
+            (&monochrome, &[Speed::Fast][..], Some("YUV400")),
+            (&alpha, &[Speed::Compact][..], None),
+        ] {
+            for &speed in profiles {
+                let stage = tempfile::tempdir_in(scratch.path())?;
+                let output =
+                    encode(&runner, source, stage.path(), speed)?.context("image output")?;
+                if let Some(chroma) = chroma {
+                    let info = runner.run(tools.command("avifdec").arg("--info").arg(&output))?;
+                    ensure!(
+                        String::from_utf8(info)?.lines().any(|line| line
+                            .split_once(':')
+                            .is_some_and(
+                                |(key, value)| key.trim() == "* Format" && value.trim() == chroma
+                            )),
+                        "{} {speed:?} needs {chroma}",
+                        source.display()
+                    );
+                }
+                let reference = stage.path().join("quality-original.png");
+                let compressed = stage.path().join("quality-output.png");
+                render_image(&runner, source, &reference, false)?;
+                render_image(&runner, &output, &compressed, false)?;
+                let score = image_score(&reference, &compressed)?;
+                println!("{} {speed:?} SSIMULACRA 2 {score:.2}", source.display());
+                if score < 82.0 {
+                    below_threshold.push(format!(
+                        "{} {speed:?} SSIMULACRA 2 {score:.2} < 82",
+                        source.display()
+                    ));
+                }
             }
         }
 

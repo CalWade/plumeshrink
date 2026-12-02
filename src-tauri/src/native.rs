@@ -75,6 +75,7 @@ pub struct Image {
     pub repetitions: u64,
     pub orientation: u64,
     pub cmyk: bool,
+    pub grayscale: bool,
 }
 
 impl Image {
@@ -90,7 +91,7 @@ impl Image {
 pub fn image(path: &Path) -> Option<Image> {
     let path = path_arg(path).ok()?;
     let mut kind = [0i8; 160];
-    let mut values = [0u64; 8];
+    let mut values = [0u64; 9];
     if unsafe {
         plume_image(
             path.as_ptr(),
@@ -115,6 +116,7 @@ pub fn image(path: &Path) -> Option<Image> {
         repetitions: values[5],
         orientation: values[6],
         cmyk: values[7] != 0,
+        grayscale: values[8] != 0,
     })
 }
 

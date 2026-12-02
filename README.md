@@ -69,7 +69,7 @@ pnpm tauri build --target x86_64-apple-darwin
 
 开发验收可运行 `pnpm build` 和 `cargo test --manifest-path src-tauri/Cargo.toml`。格式路由和保留原件的条件见[产品需求文档](docs/PRD.md)。
 
-画质回归使用生产编码路径。照片及透明图样本要求 SSIMULACRA 2 ≥ 82，视频样本要求 VMAF ≥ 93。VMAF 使用开发机上启用 `libvmaf` 的 FFmpeg。以下示例使用 Apple Silicon 上的 Homebrew `ffmpeg-full`。
+画质回归使用生产编码路径。JPEG 与无透明通道的彩色 PNG 覆盖两档 AVIF，另测灰度 PNG 的单通道及透明图的 JPEG XL 路径。图像样本要求 SSIMULACRA 2 ≥ 82，视频样本要求 VMAF ≥ 93。VMAF 使用开发机上启用 `libvmaf` 的 FFmpeg。以下示例使用 Apple Silicon 上的 Homebrew `ffmpeg-full`。
 
 ```bash
 python3 scripts/build-media.py --arch arm64
