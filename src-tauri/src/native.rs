@@ -1,15 +1,16 @@
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     io,
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 extern "C" {
     fn plume_image(path: *const i8, kind: *mut i8, size: usize, values: *mut u64) -> i32;
     fn plume_metadata(src: *const i8, dst: *const i8) -> i32;
     fn plume_publish(src: *const i8, dst: *const i8, swap: i32) -> i32;
-    fn plume_trash(path: *const i8) -> i32;
+    fn plume_trash(path: *const i8, location: *mut i8, length: usize) -> i32;
+    fn plume_preview(path: *const i8, output: *const i8, edge: usize) -> i32;
     fn plume_awake() -> u32;
     fn plume_release(id: u32);
     fn plume_image_workers() -> i32;
@@ -46,8 +47,21 @@ pub fn publish(source: &Path, target: &Path, swap: bool) -> io::Result<()> {
     checked(unsafe { plume_publish(source.as_ptr(), target.as_ptr(), i32::from(swap)) })
 }
 
-pub fn trash(path: &Path) -> io::Result<()> {
-    checked(unsafe { plume_trash(path_arg(path)?.as_ptr()) })
+pub fn trash(path: &Path) -> io::Result<Option<PathBuf>> {
+    let mut location = [0; libc::PATH_MAX as usize];
+    checked(unsafe {
+        plume_trash(
+            path_arg(path)?.as_ptr(),
+            location.as_mut_ptr(),
+            location.len(),
+        )
+    })?;
+    let location = unsafe { CStr::from_ptr(location.as_ptr()) }.to_bytes();
+    Ok((!location.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(location))))
+}
+
+pub fn preview(path: &Path, output: &Path, edge: usize) -> io::Result<()> {
+    checked(unsafe { plume_preview(path_arg(path)?.as_ptr(), path_arg(output)?.as_ptr(), edge) })
 }
 
 #[derive(Debug)]

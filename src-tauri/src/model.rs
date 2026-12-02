@@ -1,3 +1,4 @@
+use crate::scan::Stamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -43,6 +44,10 @@ pub struct Row {
     pub reason: String,
     pub before: u64,
     pub after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<Stamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_original: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]

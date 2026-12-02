@@ -155,10 +155,54 @@ int plume_metadata(const char *src, const char *dst) {
     return 0;
 }
 
-int plume_trash(const char *path) {
+int plume_preview(const char *path, const char *output, size_t edge) {
+    @autoreleasepool {
+        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)file_url(path), NULL);
+        if (!source) return EINVAL;
+        NSDictionary *options = @{
+            (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @(edge),
+        };
+        CGImageRef thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+        CFRelease(source);
+        if (!thumbnail) return EINVAL;
+        size_t w = CGImageGetWidth(thumbnail), h = CGImageGetHeight(thumbnail);
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef pixels = CGBitmapContextCreate(NULL, w, h, 8, 0, srgb,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(srgb);
+        if (pixels) {
+            CGRect frame = CGRectMake(0, 0, w, h);
+            CGContextClearRect(pixels, frame);
+            CGContextDrawImage(pixels, frame, thumbnail);
+        }
+        CGImageRelease(thumbnail);
+        if (!pixels) return EIO;
+        CGImageRef preview = CGBitmapContextCreateImage(pixels);
+        CGContextRelease(pixels);
+        if (!preview) return EIO;
+        CGImageDestinationRef destination = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)file_url(output), CFSTR("public.png"), 1, NULL);
+        BOOL ok = NO;
+        if (destination) {
+            CGImageDestinationAddImage(destination, preview, NULL);
+            ok = CGImageDestinationFinalize(destination);
+            CFRelease(destination);
+        }
+        CGImageRelease(preview);
+        return ok ? 0 : EIO;
+    }
+}
+
+int plume_trash(const char *path, char *location, size_t length) {
     @autoreleasepool {
         NSError *error = nil;
-        if ([[NSFileManager defaultManager] trashItemAtURL:file_url(path) resultingItemURL:nil error:&error]) return 0;
+        NSURL *result = nil;
+        if ([[NSFileManager defaultManager] trashItemAtURL:file_url(path) resultingItemURL:&result error:&error]) {
+            if (![result getFileSystemRepresentation:location maxLength:length]) location[0] = '\0';
+            return 0;
+        }
         NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
         return [underlying.domain isEqual:NSPOSIXErrorDomain] ? (int)underlying.code : EACCES;
     }

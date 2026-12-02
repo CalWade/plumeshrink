@@ -1,15 +1,18 @@
 mod adobe;
+mod inspection;
 mod media;
 mod metadata;
 mod model;
 mod native;
 mod picture;
 mod process;
+mod quality;
 mod queue;
 mod scan;
 mod store;
 mod video;
 
+use inspection::{Review, Sessions};
 use model::{Options, Row};
 use queue::{Manager, ScanResult, Snapshot};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -71,9 +74,50 @@ async fn export_csv(
     let m = manager.inner().clone();
     blocking(move || m.export(&path, headers, labels)).await
 }
+#[tauri::command]
+async fn open_review(
+    manager: State<'_, Arc<Manager>>,
+    sessions: State<'_, Arc<Sessions>>,
+    index: usize,
+    compatible: bool,
+) -> Result<Review, String> {
+    let manager = manager.inner().clone();
+    let sessions = sessions.inner().clone();
+    blocking(move || manager.inspect(&sessions, index, compatible)).await
+}
+#[tauri::command]
+async fn review_image(
+    sessions: State<'_, Arc<Sessions>>,
+    id: String,
+    side: usize,
+) -> Result<tauri::ipc::Response, String> {
+    let sessions = sessions.inner().clone();
+    blocking(move || sessions.image(&id, side).map(tauri::ipc::Response::new)).await
+}
+#[tauri::command]
+async fn score_review(sessions: State<'_, Arc<Sessions>>, id: String) -> Result<f64, String> {
+    let sessions = sessions.inner().clone();
+    blocking(move || sessions.score(&id)).await
+}
+#[tauri::command]
+fn close_review(sessions: State<'_, Arc<Sessions>>, id: String) {
+    sessions.close(&id);
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(Arc::new(Sessions::default()))
+        .register_asynchronous_uri_scheme_protocol("plume-review", |context, request, responder| {
+            let sessions = context
+                .app_handle()
+                .state::<Arc<Sessions>>()
+                .inner()
+                .clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(sessions.video(&request))
+            });
+        })
         .setup(|app| {
             let tools = process::Tools::locate(&app.path().resource_dir()?)?;
             let handle = app.handle().clone();
@@ -93,7 +137,11 @@ fn main() {
             job_status,
             report_rows,
             reveal_output,
-            export_csv
+            export_csv,
+            open_review,
+            review_image,
+            score_review,
+            close_review
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

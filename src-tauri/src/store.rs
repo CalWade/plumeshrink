@@ -348,7 +348,11 @@ impl Store {
         fs::remove_dir_all(stage)?;
         Ok(row)
     }
-    fn replay_with(&self, p: &Pending, trash: impl Fn(&Path) -> io::Result<()>) -> Result<Row> {
+    fn replay_with(
+        &self,
+        p: &Pending,
+        trash: impl Fn(&Path) -> io::Result<Option<PathBuf>>,
+    ) -> Result<Row> {
         let m = &self.manifest;
         let i = p.row.index;
         let entry = &m.scan.files[i];
@@ -384,7 +388,11 @@ impl Store {
                 return self.finish_pending(skipped, &stage);
             }
         }
-        if p.row.status == Status::Compressed && m.options.output == Output::InPlace {
+        let mut row = p.row.clone();
+        if row.status == Status::Compressed {
+            row.published = Some(p.candidate);
+        }
+        if row.status == Status::Compressed && m.options.output == Output::InPlace {
             let old = if p.swap { &ready } else { &source };
             let old_exists = match fs::symlink_metadata(old) {
                 Ok(_) => true,
@@ -393,7 +401,9 @@ impl Store {
             };
             if old_exists {
                 ensure!(Stamp::read(old)? == p.source, "pendingTransaction");
-                if trash(old).is_err() {
+                if let Ok(location) = trash(old) {
+                    row.trashed_original = location.filter(|path| path.to_str().is_some());
+                } else {
                     // Restore the old name before allowing cleanup of the staging directory.
                     ensure!(Stamp::read(&dest)? == p.candidate, "fileChanged");
                     native::publish(&dest, &ready, p.swap)?;
@@ -406,7 +416,7 @@ impl Store {
                 }
             }
         }
-        self.finish_pending(p.row.clone(), &stage)
+        self.finish_pending(row, &stage)
     }
     pub fn run_file(&self, i: usize, r: &Runner) -> Result<Row> {
         let m = &self.manifest;
@@ -418,6 +428,8 @@ impl Store {
             reason: reason.into(),
             before: e.size(),
             after,
+            published: None,
+            trashed_original: None,
             result,
         };
         if e.kind == Kind::PhotosLibrary
@@ -584,6 +596,8 @@ impl Store {
             reason: reason.into(),
             before: e.size(),
             after: e.size(),
+            published: None,
+            trashed_original: None,
         };
         self.record(&row)?;
         Ok(row)
@@ -794,6 +808,8 @@ mod tests {
                             reason: "lossless".into(),
                             before: 18,
                             after: 3,
+                            published: None,
+                            trashed_original: None,
                         },
                         source: Stamp::read(&src)?,
                         candidate: Stamp::read(&ready)?,
@@ -809,7 +825,7 @@ mod tests {
                         if trash_fails {
                             Err(io::ErrorKind::PermissionDenied.into())
                         } else {
-                            fs::rename(path, &trash)
+                            fs::rename(path, &trash).map(|()| Some(trash.clone()))
                         }
                     })?;
                     if trash_fails {
@@ -819,6 +835,8 @@ mod tests {
                     } else {
                         assert_eq!(row.status, Status::Compressed);
                         assert_eq!(fs::read(root.join(&dest))?, b"new");
+                        assert_eq!(row.trashed_original.as_deref(), Some(trash.as_path()));
+                        assert_eq!(row.published, Some(Stamp::read(&root.join(&dest))?));
                         assert_eq!(fs::read(trash)?, b"the original bytes");
                         assert!(swap || !src.exists());
                     }
@@ -859,6 +877,8 @@ mod tests {
                 reason: "lossless".into(),
                 before: 8,
                 after: 3,
+                published: None,
+                trashed_original: None,
             },
             source: Stamp::read(&source.join("pic.png"))?,
             candidate: Stamp::read(&ready)?,

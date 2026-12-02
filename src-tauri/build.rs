@@ -10,6 +10,7 @@ fn main() {
         "UniformTypeIdentifiers",
         "IOKit",
         "CoreFoundation",
+        "CoreGraphics",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

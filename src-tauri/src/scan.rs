@@ -144,7 +144,7 @@ pub fn in_photos_library(path: &Path) -> bool {
     path.ancestors().any(photos_library)
 }
 
-fn kind(path: &Path) -> std::io::Result<Kind> {
+pub(crate) fn kind(path: &Path) -> std::io::Result<Kind> {
     use Kind::*;
     let mut buffer = [0u8; 512];
     let n = fs::File::open(path)?.read(&mut buffer)?;

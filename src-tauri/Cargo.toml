@@ -24,6 +24,8 @@ uuid = { version = "1", features = ["v4"] }
 unicode-normalization = "0.1"
 sha2 = "0.10"
 csv = "1"
+png = "0.18"
+ssimulacra2 = { version = "0.5.1", default-features = false }
 
 [profile.dev]
 debug = 0

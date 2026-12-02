@@ -1,4 +1,5 @@
 use crate::{
+    inspection::{ReportMedia, Review, Sessions},
     model::{FileProgress, Options, Output, Row, Status},
     native,
     process::{is_no_space, Control, Runner, Tools, CANCEL, DISK, EXIT, PAUSE, RUN},
@@ -457,6 +458,27 @@ impl Manager {
             .unwrap_or_default();
         rows.sort_by_key(|r| r.index);
         rows
+    }
+    pub fn inspect(&self, sessions: &Sessions, index: usize, compatible: bool) -> Result<Review> {
+        let (store, row) = {
+            let state = self.state.lock().unwrap();
+            let job = state.job.as_ref().context("reviewUnavailable")?;
+            ensure!(
+                matches!(job.phase.as_str(), "finished" | "cancelled"),
+                "reviewUnavailable"
+            );
+            let row = job
+                .rows
+                .iter()
+                .find(|row| row.index == index)
+                .context("reviewUnavailable")?;
+            (job.store.clone(), row.clone())
+        };
+        sessions.prepare(
+            &self.tools,
+            ReportMedia::verified(&store, &row)?,
+            compatible,
+        )
     }
     pub fn reveal(&self) -> Result<()> {
         let output = self.snapshot().output.context("noJob")?;
