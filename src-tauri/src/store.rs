@@ -499,6 +499,7 @@ impl Store {
                     "metadata" => Decision::Keep("metadata"),
                     "quality" | "animation" => Decision::Keep("quality"),
                     "hdr" => Decision::Keep("hdr"),
+                    "videoRateUnknown" => Decision::Keep("videoRateUnknown"),
                     "damaged" => Decision::Skip("damaged"),
                     _ => Decision::Skip("encodeFailed"),
                 }

@@ -43,6 +43,55 @@ fn fps(s: &Value) -> f64 {
 fn tight(codec: &str, rate: f64, width: f64, height: f64, fps: f64) -> bool {
     codec == "av1" || (rate > 0.0 && rate <= (width * height * fps * 0.045).max(200_000.0))
 }
+
+fn video_rate(r: &Runner, path: &Path, stream: &Value) -> Result<f64> {
+    let declared = number(&stream["bit_rate"]);
+    if declared.is_finite() && declared > 0.0 {
+        return Ok(declared);
+    }
+    // Some containers omit the per-stream rate. Count only the video packets
+    // by copying them to /dev/null, without decoding or creating a temp file.
+    let progress = r.run(
+        r.tools
+            .command("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+                "-f",
+                "rawvideo",
+                "-nostats",
+                "-stats_period",
+                "60",
+                "-progress",
+                "pipe:1",
+                "-y",
+                "/dev/null",
+            ]),
+    )?;
+    let progress = std::str::from_utf8(&progress)?;
+    let end = progress
+        .trim_end()
+        .strip_suffix("progress=end")
+        .context("incomplete bitrate probe")?;
+    let final_update = end.rsplit("progress=continue\n").next().unwrap_or(end);
+    let field = |prefix: &str| {
+        final_update
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix)?.parse::<u64>().ok())
+    };
+    let bytes = field("total_size=").context("missing video packet size")?;
+    let mut seconds = number(&stream["duration"]);
+    if !seconds.is_finite() || seconds <= 0.0 {
+        seconds = field("out_time_us=").context("missing video packet time")? as f64 / 1_000_000.0;
+    }
+    ensure!(bytes > 0 && seconds > 0.0, "empty video stream");
+    Ok(8.0 * bytes as f64 / seconds)
+}
+
 fn hash_video(r: &Runner, path: &Path, pix: &str) -> Result<Vec<u8>> {
     r.run(
         r.tools
@@ -141,6 +190,14 @@ fn verify_streams(src: &Value, dst: &Value) -> Result<()> {
                 ensure!(out["tags"]["language"] == lang, "metadata");
             }
         }
+        if field(input, "codec_type") == "subtitle" {
+            ensure!(
+                input["codec_name"] == out["codec_name"]
+                    && input["disposition"]["default"] == out["disposition"]["default"]
+                    && input["disposition"]["forced"] == out["disposition"]["forced"],
+                "metadata"
+            );
+        }
         for side in input["side_data_list"].as_array().into_iter().flatten() {
             if side.get("rotation").is_some() || field(side, "side_data_type").contains("DOVI") {
                 ensure!(
@@ -191,11 +248,13 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
     if !duration.is_finite() || duration <= 0.0 {
         return Ok(Skip("damaged"));
     }
-    let rate = number(&s["bit_rate"]);
-    let rate = if rate > 0.0 {
-        rate
+    if !archive && codec == "av1" {
+        return Ok(Keep("lowRate"));
+    }
+    let rate = if archive {
+        0.0
     } else {
-        number(&input["format"]["bit_rate"])
+        video_rate(r, src, s).context("videoRateUnknown")?
     };
     if !archive
         && tight(
@@ -228,7 +287,11 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
     }) {
         return Ok(Keep("hdr"));
     }
-    let target = stage.join(if archive {
+    let subtitles = streams
+        .iter()
+        .any(|stream| field(stream, "codec_type") == "subtitle");
+    let matroska = archive || subtitles;
+    let target = stage.join(if matroska {
         "encoded.mkv"
     } else {
         "encoded.mp4"
@@ -260,9 +323,10 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
             "main10",
             "-pix_fmt:v:0",
             "p010le",
-            "-tag:v:0",
-            "hvc1",
         ]);
+        if !matroska {
+            cmd.args(["-tag:v:0", "hvc1"]);
+        }
         if cfg!(target_arch = "aarch64") {
             cmd.args(["-q:v:0", "65"]);
         } else {
@@ -299,19 +363,20 @@ pub fn encode(r: &Runner, entry: &Entry, src: &Path, stage: &Path, o: Options) -
             cmd.args([option, value]);
         }
     }
-    if !archive {
+    if !matroska {
         cmd.args(["-movflags", "+use_metadata_tags+faststart"]);
     }
     cmd.args(["-progress", "pipe:1", "-stats_period", "0.25", "-nostats"])
         .arg(&target);
     (r.progress)(FileProgress::Encoding { fraction: None });
     if let Err(error) = r.execute(&mut cmd, Some(duration)) {
+        let detail = error.to_string().to_lowercase();
+        if subtitles && detail.contains("subtitle codec") && detail.contains("not supported") {
+            return Ok(Keep("subtitleUnsupported"));
+        }
         if !archive
             && o.speed == Speed::Fast
-            && error
-                .to_string()
-                .to_lowercase()
-                .contains("cannot create compression session")
+            && detail.contains("cannot create compression session")
         {
             return Ok(Keep("hardwareUnavailable"));
         }
@@ -454,6 +519,125 @@ mod codec_tests {
             assert_eq!(info["streams"][0]["color_primaries"], "bt2020");
             assert_eq!(info["streams"][1]["tags"]["language"], "eng");
         }
+        let srt = root.path().join("captions.srt");
+        std::fs::write(&srt, "1\n00:00:00,150 --> 00:00:00,850\nPlume subtitle\n")?;
+        let with_subtitles = root.path().join("subtitled.mkv");
+        r.run(
+            tools
+                .command("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&src)
+                .arg("-i")
+                .arg(&srt)
+                .args([
+                    "-map",
+                    "0",
+                    "-map",
+                    "1:s",
+                    "-c",
+                    "copy",
+                    "-metadata:s:s:0",
+                    "language=eng",
+                    "-disposition:s:0",
+                    "forced",
+                ])
+                .arg(&with_subtitles),
+        )?;
+        let scan = Scan::read(root.path(), &tools)?;
+        let entry = scan
+            .files
+            .iter()
+            .find(|entry| entry.path == Path::new("subtitled.mkv"))
+            .context("subtitle input")?;
+        let caption = |path: &Path| {
+            r.run(
+                tools
+                    .command("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(path)
+                    .args(["-map", "0:s:0", "-c", "copy", "-f", "srt", "-"]),
+            )
+        };
+        for speed in [Speed::Compact, Speed::Fast] {
+            let stage = tempfile::tempdir_in(root.path())?;
+            let result = encode(
+                &r,
+                entry,
+                &with_subtitles,
+                stage.path(),
+                Options {
+                    mode: Mode::Everyday,
+                    speed,
+                    output: Output::Mirror,
+                },
+            )?;
+            if speed == Speed::Fast && matches!(result, Decision::Keep("hardwareUnavailable")) {
+                continue;
+            }
+            let Decision::Candidate(file, _) = result else {
+                bail!("expected a subtitled video");
+            };
+            assert_eq!(file.extension().unwrap(), "mkv");
+            assert_eq!(caption(&file)?, caption(&with_subtitles)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn low_rate_video_is_protected_even_with_a_large_audio_track() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("clip.mkv");
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
+        let r = Runner {
+            tools: &tools,
+            control: &Control::default(),
+            volume: root.path(),
+            progress: &|_| {},
+        };
+        r.run(
+            tools
+                .command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=64x64:rate=5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=sample_rate=48000",
+                    "-t",
+                    "2",
+                    "-c:v",
+                    "mjpeg",
+                    "-c:a",
+                    "pcm_s16le",
+                ])
+                .arg(&src),
+        )?;
+        let info = probe(&r, &src)?;
+        let video = &info["streams"][0];
+        assert!(video["bit_rate"].is_null());
+        assert!(number(&info["format"]["bit_rate"]) > 200_000.0);
+        assert!(video_rate(&r, &src, video)? < 200_000.0);
+        let scan = Scan::read(root.path(), &tools)?;
+        let stage = tempfile::tempdir()?;
+        assert!(matches!(
+            encode(
+                &r,
+                &scan.files[0],
+                &src,
+                stage.path(),
+                Options {
+                    mode: Mode::Everyday,
+                    speed: Speed::Compact,
+                    output: Output::Mirror
+                },
+            )?,
+            Decision::Keep("lowRate")
+        ));
         Ok(())
     }
 }

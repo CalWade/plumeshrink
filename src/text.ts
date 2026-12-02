@@ -92,6 +92,14 @@ export const labels: Record<string, string> = {
     "视频已经很紧凑，再压缩容易损失细节。",
     "The video is already compact. Re-encoding could lose detail.",
   ),
+  videoRateUnknown: t(
+    "无法确认视频画面是否适合再次压缩，已保留原片。",
+    "Could not determine whether the video should be re-encoded. Kept the original.",
+  ),
+  subtitleUnsupported: t(
+    "压缩输出无法保留这条字幕，已保留含字幕的原片。",
+    "Kept the original because the subtitle track could not be carried over.",
+  ),
   alphaVideo: t("保留原视频的透明背景。", "Kept the transparent background."),
   hardwareUnavailable: t(
     "这台 Mac 的硬件编码器当前不可用，已保留原片。",
