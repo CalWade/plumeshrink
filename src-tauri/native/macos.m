@@ -5,7 +5,6 @@
 #include <copyfile.h>
 #include <sys/attr.h>
 #include <sys/stat.h>
-#include <sys/sysctl.h>
 #include <sys/xattr.h>
 #include <errno.h>
 #include <stdio.h>
@@ -224,10 +223,6 @@ void plume_release(uint32_t identifier) {
     if (identifier != kIOPMNullAssertionID) IOPMAssertionRelease(identifier);
 }
 
-int plume_image_workers(void) {
-    int cores = 0;
-    size_t length = sizeof(cores);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &length, NULL, 0) != 0)
-        sysctlbyname("hw.physicalcpu", &cores, &length, NULL, 0);
-    return cores > 0 ? MIN(cores, 6) : 4;
+uint64_t plume_physical_memory(void) {
+    return [NSProcessInfo processInfo].physicalMemory;
 }

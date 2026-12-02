@@ -95,6 +95,8 @@ pub struct Runner<'a> {
     pub control: &'a Control,
     pub volume: &'a Path,
     pub progress: &'a (dyn Fn(FileProgress) + Sync),
+    // None lets avifenc use all cores when the image has the queue to itself.
+    pub avif_jobs: Option<usize>,
 }
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -227,6 +229,7 @@ mod tests {
             control: &control,
             volume: folder.path(),
             progress: &|_| {},
+            avif_jobs: Some(1),
         };
         let started = Instant::now();
         thread::scope(|scope| -> Result<()> {

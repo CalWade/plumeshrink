@@ -13,7 +13,7 @@ extern "C" {
     fn plume_preview(path: *const i8, output: *const i8, edge: usize) -> i32;
     fn plume_awake() -> u32;
     fn plume_release(id: u32);
-    fn plume_image_workers() -> i32;
+    fn plume_physical_memory() -> u64;
     fn plume_open_image(path: *const i8) -> *mut libc::c_void;
     fn plume_close_image(source: *mut libc::c_void);
     fn plume_auxiliary(source: *mut libc::c_void) -> i32;
@@ -164,6 +164,6 @@ impl Drop for Awake {
         unsafe { plume_release(self.0) };
     }
 }
-pub fn workers() -> usize {
-    unsafe { plume_image_workers() as usize }
+pub fn physical_memory() -> u64 {
+    unsafe { plume_physical_memory() }
 }

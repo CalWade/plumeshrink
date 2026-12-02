@@ -22,7 +22,7 @@
 - **系统**。目标为 macOS 13.0 Ventura 及以上，兼容 Apple Silicon 与 Intel。AVIF 和 JPEG XL 原生预览的最低系统版本待实机验证。
 - **桌面应用**。采用 Tauri v2 + Rust。Tauri 承载 TypeScript 界面，支持 macOS 文件夹拖拽。Rust 后端负责媒体任务调度和文件操作，通过 macOS 系统 API 将文件移入废纸篓，并调用 Darwin `copyfile` 克隆文件属性。
 - **媒体引擎**。将 FFmpeg（编译启用 `libsvtav1` 和 `videotoolbox`）、`avifenc`（libavif）、`cjxl`（libjxl）和 ExifTool 打包到 App Bundle Resources。
-- **调度**。图片任务按 CPU 性能核数量开启多进程队列，建议 4～6 并发。视频任务串行，一次只处理一个视频，由该任务使用多核，避免内存溢出和系统卡顿。
+- **调度**。图片队列按逻辑核心数与内存安排最多 10 个并发，文件完成后立即补位。超过 4,000 万像素的图片有单独的并发上限，例如 16 GB 内存的 Mac 最多同时处理 2 张大图。并行的 AVIF 编码进程共享线程预算，单张图片独占队列时使用 `avifenc -j all`。图片队列结束后，视频逐个处理。
 
 ## 2. 用户交互与界面流程
 

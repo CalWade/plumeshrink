@@ -439,6 +439,7 @@ mod codec_tests {
             control: &control,
             volume: root.path(),
             progress: &|progress| updates.lock().unwrap().push(progress),
+            avif_jobs: Some(1),
         };
         r.run(
             tools
@@ -593,6 +594,7 @@ mod codec_tests {
             control: &Control::default(),
             volume: root.path(),
             progress: &|_| {},
+            avif_jobs: Some(1),
         };
         r.run(
             tools

@@ -10,10 +10,11 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use fs2::FileExt;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     fs::{self, File},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread,
 };
 
@@ -162,6 +163,84 @@ struct State {
     scan: Option<Scan>,
     job: Option<Job>,
 }
+
+#[derive(Clone, Copy)]
+struct ImageTask {
+    index: usize,
+    large: bool,
+    avif_jobs: Option<usize>,
+}
+
+struct ImageQueue {
+    regular: VecDeque<usize>,
+    large: VecDeque<usize>,
+    cpus: usize,
+    workers: usize,
+    large_limit: usize,
+    active: usize,
+    active_large: usize,
+    active_threads: usize,
+}
+
+impl ImageQueue {
+    fn new(cpus: usize, memory: u64) -> Self {
+        let gib = (memory >> 30) as usize;
+        let workers = cpus.min(10).min((gib / 2).max(1));
+        Self {
+            regular: VecDeque::new(),
+            large: VecDeque::new(),
+            cpus,
+            workers,
+            // Large images need separate headroom for decode, encode and validation.
+            large_limit: workers.min((gib / 8).clamp(1, 4)),
+            active: 0,
+            active_large: 0,
+            active_threads: 0,
+        }
+    }
+
+    fn next(&mut self) -> Option<ImageTask> {
+        let free = self.cpus - self.active_threads;
+        let ready_large = self.large.len().min(self.large_limit - self.active_large);
+        let slots = (self.workers - self.active)
+            .min(free)
+            .min(self.regular.len() + ready_large);
+        if slots == 0 {
+            return None;
+        }
+        let solo = self.active == 0 && self.regular.len() + self.large.len() == 1;
+        // Start slow images early. While their slots are full, keep refilling
+        // the other workers with regular files.
+        let large = ready_large > 0;
+        let index = if large {
+            self.large.pop_front()?
+        } else {
+            self.regular.pop_front()?
+        };
+        let jobs = free
+            .div_ceil(slots)
+            .max(if large { 2 } else { 1 })
+            .min(free);
+        Some(ImageTask {
+            index,
+            large,
+            avif_jobs: (!solo).then_some(jobs),
+        })
+    }
+
+    fn started(&mut self, task: ImageTask) {
+        self.active += 1;
+        self.active_large += usize::from(task.large);
+        self.active_threads += task.avif_jobs.unwrap_or(self.cpus);
+    }
+
+    fn completed(&mut self, task: ImageTask) {
+        self.active -= 1;
+        self.active_large -= usize::from(task.large);
+        self.active_threads -= task.avif_jobs.unwrap_or(self.cpus);
+    }
+}
+
 pub struct Manager {
     data: PathBuf,
     tools: Tools,
@@ -254,7 +333,7 @@ impl Manager {
     fn launch(self: &Arc<Self>) {
         let manager = Arc::clone(self);
         thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| manager.drive()));
+            let result = catch_unwind(AssertUnwindSafe(|| manager.drive()));
             if !matches!(result, Ok(Ok(()))) {
                 let mut s = manager.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(j) = s.job.as_mut() {
@@ -343,37 +422,24 @@ impl Manager {
             }
         }
         let files = &store.manifest.scan.files;
-        let remaining: Vec<usize> = (0..files.len()).filter(|i| !done.contains(i)).collect();
-        let mut cursor = 0;
-        while cursor < remaining.len() && self.control.get() == RUN {
-            if fs2::available_space(&store.manifest.output)? < FLOOR {
-                self.control.disk();
+        let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+        let mut images = ImageQueue::new(cpus, native::physical_memory());
+        let mut videos = Vec::new();
+        for (index, entry) in files.iter().enumerate().filter(|(i, _)| !done.contains(i)) {
+            if entry.kind == Kind::Video {
+                videos.push(index);
+            } else if entry.needs_large_image_slot() {
+                images.large.push_back(index);
+            } else {
+                images.regular.push_back(index);
+            }
+        }
+        self.work_images(&store, images)?;
+        for index in videos {
+            if !self.can_dispatch(&store)? {
                 break;
             }
-            let mut end = cursor + 1;
-            if files[remaining[cursor]].kind != Kind::Video {
-                while end < remaining.len()
-                    && end - cursor < native::workers()
-                    && files[remaining[end]].kind != Kind::Video
-                {
-                    end += 1;
-                }
-            }
-            thread::scope(|scope| -> Result<()> {
-                let mut workers = Vec::new();
-                for &index in &remaining[cursor..end] {
-                    if self.control.get() != RUN {
-                        break;
-                    }
-                    let store = &store;
-                    workers.push(scope.spawn(move || self.work(store, index)));
-                }
-                for worker in workers {
-                    worker.join().map_err(|_| anyhow!("workerStopped"))??;
-                }
-                Ok(())
-            })?;
-            cursor = end;
+            self.work(&store, index, None)?;
         }
         let mut s = self.state.lock().unwrap();
         let j = s.job.as_mut().context("noJob")?;
@@ -392,7 +458,45 @@ impl Manager {
         }
         Ok(())
     }
-    fn work(&self, store: &Store, index: usize) -> Result<()> {
+    fn can_dispatch(&self, store: &Store) -> Result<bool> {
+        if self.control.get() != RUN {
+            return Ok(false);
+        }
+        if fs2::available_space(&store.manifest.output)? < FLOOR {
+            self.control.disk();
+        }
+        Ok(self.control.get() == RUN)
+    }
+
+    fn work_images(&self, store: &Store, mut images: ImageQueue) -> Result<()> {
+        thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            loop {
+                while let Some(task) = images.next() {
+                    if !self.can_dispatch(store)? {
+                        break;
+                    }
+                    images.started(task);
+                    let send = send.clone();
+                    scope.spawn(move || {
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            self.work(store, task.index, task.avif_jobs)
+                        }))
+                        .unwrap_or_else(|_| Err(anyhow!("workerStopped")));
+                        let _ = send.send((task, result));
+                    });
+                }
+                if images.active == 0 {
+                    return Ok(());
+                }
+                let (task, result) = receive.recv()?;
+                images.completed(task);
+                result?;
+            }
+        })
+    }
+
+    fn work(&self, store: &Store, index: usize, avif_jobs: Option<usize>) -> Result<()> {
         self.state
             .lock()
             .unwrap()
@@ -423,6 +527,7 @@ impl Manager {
             control: &self.control,
             volume: &store.manifest.output,
             progress: &progress,
+            avif_jobs,
         };
         let row = match store.run_file(index, &r) {
             Ok(row) => Some(row),
@@ -576,6 +681,47 @@ mod tests {
                 result => return result,
             }
         }
+    }
+
+    #[test]
+    fn refills_regular_slots_while_large_images_are_running() -> Result<()> {
+        let mut queue = ImageQueue::new(8, 16 << 30);
+        queue.large.extend(0..3);
+        queue.regular.extend(3..10);
+        let mut active = Vec::new();
+        while let Some(task) = queue.next() {
+            queue.started(task);
+            active.push(task);
+        }
+        assert_eq!(queue.active_large, 2);
+        assert_eq!(queue.active_threads, 8);
+        assert_eq!(active.len(), 6);
+
+        queue.completed(active.pop().context("regular image")?);
+        let next = queue.next().context("refill")?;
+        assert_eq!(next.index, 7);
+        assert_eq!(next.avif_jobs, Some(1));
+        queue.started(next);
+        assert!(queue.next().is_none());
+
+        queue.completed(active[0]);
+        let next = queue.next().context("large image")?;
+        assert_eq!(next.index, 2);
+        assert_eq!(next.avif_jobs, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn single_image_can_use_all_encoder_threads() -> Result<()> {
+        let mut queue = ImageQueue::new(8, 16 << 30);
+        queue.large.push_back(0);
+        let task = queue.next().context("single image")?;
+        assert_eq!(task.avif_jobs, None);
+        queue.started(task);
+        assert_eq!(queue.active_threads, 8);
+        queue.completed(task);
+        assert_eq!(queue.active_threads, 0);
+        Ok(())
     }
 
     #[test]

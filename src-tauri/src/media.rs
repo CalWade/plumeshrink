@@ -105,6 +105,7 @@ mod tests {
             control: &control,
             volume: root.path(),
             progress: &|_| {},
+            avif_jobs: Some(1),
         };
         runner.run(
             tools
@@ -273,6 +274,7 @@ mod tests {
             control: &control,
             volume: temp.path(),
             progress: &|_| {},
+            avif_jobs: Some(1),
         };
         let photo = root.join("旅行 0042.jpg");
         let movie = root.join("旅行 0042.mov");
@@ -389,6 +391,7 @@ mod tests {
             control: &control,
             volume: folder.path(),
             progress: &|_| {},
+            avif_jobs: Some(1),
         };
         runner.run(
             tools
@@ -449,6 +452,7 @@ mod tests {
             control: &control,
             volume: temp.path(),
             progress: &|_| {},
+            avif_jobs: Some(1),
         };
         let transparent = inputs.join("alpha.png");
         let opaque = temp.path().join("source.png");

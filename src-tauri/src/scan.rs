@@ -55,6 +55,10 @@ impl Kind {
                 | Self::Image
         )
     }
+
+    fn may_encode_image(self) -> bool {
+        self.image() && !matches!(self, Self::Raw | Self::Avif | Self::Jxl)
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -91,10 +95,17 @@ pub struct Entry {
     pub kind: Kind,
     pub stamp: Option<Stamp>,
     pub live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pixels: Option<u64>,
 }
 impl Entry {
     pub fn size(&self) -> u64 {
         self.stamp.map(|s| s.bytes).unwrap_or_default()
+    }
+
+    pub fn needs_large_image_slot(&self) -> bool {
+        // Unknown dimensions, including in older checkpoints, use the tighter limit.
+        self.kind.may_encode_image() && self.pixels.is_none_or(|pixels| pixels > 40_000_000)
     }
 }
 
@@ -271,6 +282,7 @@ impl Scan {
                         kind: Kind::PhotosLibrary,
                         stamp: None,
                         live: false,
+                        pixels: None,
                     });
                 } else {
                     directories.push(relative);
@@ -289,11 +301,17 @@ impl Scan {
                     .or_default()
                     .push(files.len());
             }
+            let pixels = if k.may_encode_image() {
+                native::image(&path).map(|image| image.width.saturating_mul(image.height))
+            } else {
+                None
+            };
             files.push(Entry {
                 path: relative,
                 kind: k,
                 stamp: meta.filter(|m| m.is_file()).as_ref().map(Into::into),
                 live: false,
+                pixels,
             });
         }
         verify_live_pairs(&root, tools, &mut files, candidates).context("livePhotoScan")?;

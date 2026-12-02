@@ -656,6 +656,7 @@ mod tests {
             control: &control,
             volume: base.path(),
             progress: &|_| {},
+            avif_jobs: Some(1),
         };
         let jpg = root.join("trips/a.jpg");
         r.run(

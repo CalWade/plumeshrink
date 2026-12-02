@@ -155,6 +155,11 @@ fn input_file(source: &Path, stage: &Path, kind: Kind) -> Result<PathBuf> {
     Ok(alias)
 }
 
+fn avif_jobs(r: &Runner) -> String {
+    r.avif_jobs
+        .map_or_else(|| "all".to_owned(), |n| n.to_string())
+}
+
 fn avif_encoder(r: &Runner, preference: Speed, kind: Kind, orientation: u64) -> Command {
     let (speed, quality) = match (preference, kind) {
         (Speed::Compact, _) => ("3", "70"),
@@ -163,7 +168,7 @@ fn avif_encoder(r: &Runner, preference: Speed, kind: Kind, orientation: u64) -> 
         (Speed::Fast, _) => ("6", "68"),
     };
     let mut cmd = r.tools.command("avifenc");
-    cmd.args(["-j", "1", "-s", speed, "-q", quality, "-d", "10"]);
+    cmd.args(["-j", &avif_jobs(r), "-s", speed, "-q", quality, "-d", "10"]);
     // libavif imports the JPEG orientation automatically. Supply the same
     // transform for PNG input, whose EXIF orientation libavif ignores.
     let transform: &[&str] = match orientation {
@@ -340,12 +345,13 @@ pub fn encode(
             bail!("quality");
         }
     } else {
-        // Always decode the bitstream with the bundled AVIF decoder, including on older macOS.
+        // Validate on all supported macOS versions with the same thread budget
+        // as encoding. The decoder otherwise defaults to all cores.
         let decoded = stage.join("decoded.png");
         r.run(
             r.tools
                 .command("avifdec")
-                .args(["--index", "0"])
+                .args(["-j", &avif_jobs(r), "--index", "0"])
                 .arg(&target)
                 .arg(&decoded),
         )?;
@@ -355,7 +361,12 @@ pub fn encode(
             bail!("quality");
         }
         if animation {
-            let timing = r.run(r.tools.command("avifdec").arg("--info").arg(&target))?;
+            let timing = r.run(
+                r.tools
+                    .command("avifdec")
+                    .args(["-j", &avif_jobs(r), "--info"])
+                    .arg(&target),
+            )?;
             let timing = String::from_utf8_lossy(&timing);
             let deltas: Vec<u32> = timing
                 .lines()

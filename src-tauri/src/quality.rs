@@ -133,6 +133,7 @@ mod tests {
             volume: scratch.path(),
             control: &Control::default(),
             progress: &|_| {},
+            avif_jobs: None,
         };
         let arch = if cfg!(target_arch = "aarch64") {
             "arm64"

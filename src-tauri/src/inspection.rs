@@ -202,6 +202,7 @@ impl Sessions {
             volume: temp.path(),
             control: &Control::default(),
             progress: &|_| {},
+            avif_jobs: Some(1),
         };
         let video = pair.kind == Kind::Video;
         let animated = !video && native::image(&pair.original).is_some_and(|info| info.frames > 1);
