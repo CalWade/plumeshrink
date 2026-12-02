@@ -68,3 +68,12 @@ pnpm tauri build --target x86_64-apple-darwin
 原生架构的产物位于 `src-tauri/target/release/bundle/`，指定目标的产物位于对应目标三元组的 `release/bundle/` 下。应用为 `macos/Plume.app`，磁盘映像为 `dmg/Plume-macOS-arm64.dmg` 或 `dmg/Plume-macOS-x86_64.dmg`。
 
 开发验收可运行 `pnpm build` 和 `cargo test --manifest-path src-tauri/Cargo.toml`。格式路由和保留原件的条件见[产品需求文档](docs/PRD.md)。
+
+画质回归使用生产编码路径。照片及透明图样本要求 SSIMULACRA 2 ≥ 82，视频样本要求 VMAF ≥ 93。VMAF 使用开发机上启用 `libvmaf` 的 FFmpeg。以下示例使用 Apple Silicon 上的 Homebrew `ffmpeg-full`。
+
+```bash
+python3 scripts/build-media.py --arch arm64
+export PLUME_TEST_ENGINE_BIN="$PWD/src-tauri/target/engines-arm64/bundle/bin"
+export PLUME_VMAF_FFMPEG="$(brew --prefix ffmpeg-full)/bin/ffmpeg"
+cargo test --locked --manifest-path src-tauri/Cargo.toml quality_regression -- --ignored --nocapture
+```

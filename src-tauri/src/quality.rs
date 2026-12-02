@@ -41,3 +41,186 @@ pub fn image_score(original: &Path, result: &Path) -> Result<f64> {
     ensure!(score.is_finite(), "invalid image score");
     Ok(score.min(100.0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        inspection::render_image,
+        media::{self, Decision},
+        model::{Mode, Options, Output, Speed},
+        process::{Control, Runner, Tools},
+        scan::Scan,
+    };
+    use anyhow::bail;
+    use std::{env, fs, path::PathBuf, process::Command};
+
+    fn encode(
+        runner: &Runner,
+        source: &Path,
+        stage: &Path,
+        speed: Speed,
+    ) -> Result<Option<PathBuf>> {
+        let scan = Scan::read(source.parent().unwrap(), runner.tools)?;
+        let entry = scan
+            .files
+            .iter()
+            .find(|entry| entry.path.file_name() == source.file_name())
+            .context("fixture")?;
+        let result = media::encode(
+            runner,
+            entry,
+            source,
+            stage,
+            Options {
+                mode: Mode::Everyday,
+                output: Output::Mirror,
+                speed,
+            },
+        )?;
+        match result {
+            Decision::Candidate(path, _) => Ok(Some(path)),
+            Decision::Keep("hardwareUnavailable") if speed == Speed::Fast => Ok(None),
+            Decision::Keep(reason) | Decision::Skip(reason) => {
+                bail!("{}: {reason}", source.display())
+            }
+        }
+    }
+
+    fn vmaf(ffmpeg: &Path, reference: &Path, result: &Path) -> Result<f64> {
+        let output = Command::new(ffmpeg)
+            .env("LC_ALL", "C")
+            .args(["-nostdin", "-hide_banner", "-nostats", "-i"])
+            .arg(result)
+            .arg("-i")
+            .arg(reference)
+            .args([
+                "-filter_complex",
+                "[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p10le[dist];[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p10le[ref];[dist][ref]libvmaf=model=version=vmaf_v0.6.1:n_threads=2",
+                "-an", "-f", "null", "-",
+            ])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "libvmaf failed: {stderr}");
+        let score = stderr
+            .lines()
+            .find_map(|line| {
+                line.split_once("VMAF score: ")?
+                    .1
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .context("missing VMAF score")?;
+        ensure!(score.is_finite(), "invalid VMAF score");
+        Ok(score)
+    }
+
+    #[test]
+    #[ignore = "media-quality gate requires bundled engines and PLUME_VMAF_FFMPEG"]
+    fn quality_regression() -> Result<()> {
+        let vmaf_ffmpeg = PathBuf::from(
+            env::var_os("PLUME_VMAF_FFMPEG")
+                .context("Provide FFmpeg with libvmaf in PLUME_VMAF_FFMPEG")?,
+        );
+        let scratch = tempfile::tempdir()?;
+        let inputs = scratch.path().join("inputs");
+        fs::create_dir(&inputs)?;
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tools = Tools::locate(&project.join("resources"))?;
+        let runner = Runner {
+            tools: &tools,
+            volume: scratch.path(),
+            control: &Control::default(),
+            progress: &|_| {},
+        };
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        let photo = inputs.join("colour-photo.jpg");
+        // This is an sRGB photograph from the version of libavif locked by build-media.py.
+        fs::copy(
+            project.join(format!(
+                "target/engines-{arch}/src-libavif/tests/data/paris_exif_xmp_icc.jpg"
+            )),
+            &photo,
+        )?;
+        let alpha = inputs.join("transparent-graphics.png");
+        let mut below_threshold = Vec::new();
+        runner.run(
+            tools
+                .command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=768x512:rate=1",
+                    "-vf",
+                    "format=rgba,colorchannelmixer=aa=0.65",
+                    "-frames:v",
+                    "1",
+                ])
+                .arg(&alpha),
+        )?;
+        for source in [&photo, &alpha] {
+            let stage = tempfile::tempdir_in(scratch.path())?;
+            let output =
+                encode(&runner, source, stage.path(), Speed::Compact)?.context("image output")?;
+            let reference = stage.path().join("quality-original.png");
+            let compressed = stage.path().join("quality-output.png");
+            render_image(&runner, source, &reference, false)?;
+            render_image(&runner, &output, &compressed, false)?;
+            let score = image_score(&reference, &compressed)?;
+            println!("{} SSIMULACRA 2 {score:.2}", source.display());
+            if score < 82.0 {
+                below_threshold.push(format!("{} SSIMULACRA 2 {score:.2} < 82", source.display()));
+            }
+        }
+
+        for (name, input) in [
+            ("moving-pattern", "testsrc2=size=960x540:rate=24"),
+            ("moving-texture", "mandelbrot=size=960x540:rate=24"),
+        ] {
+            let source = inputs.join(format!("{name}.mov"));
+            runner.run(
+                tools
+                    .command("ffmpeg")
+                    .args([
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        input,
+                        "-t",
+                        "2",
+                        "-c:v",
+                        "prores_ks",
+                        "-profile:v",
+                        "2",
+                        "-pix_fmt",
+                        "yuv422p10le",
+                    ])
+                    .arg(&source),
+            )?;
+            for speed in [Speed::Compact, Speed::Fast] {
+                let stage = tempfile::tempdir_in(scratch.path())?;
+                let Some(output) = encode(&runner, &source, stage.path(), speed)? else {
+                    println!("{name} fast preview gate: hardware encoder unavailable");
+                    continue;
+                };
+                let score = vmaf(&vmaf_ffmpeg, &source, &output)?;
+                println!("{name} {speed:?} VMAF {score:.2}");
+                if score < 93.0 {
+                    below_threshold.push(format!("{name} {speed:?} VMAF {score:.2} < 93"));
+                }
+            }
+        }
+        ensure!(below_threshold.is_empty(), "{}", below_threshold.join("\n"));
+        Ok(())
+    }
+}

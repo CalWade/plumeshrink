@@ -157,7 +157,7 @@ fn input_file(source: &Path, stage: &Path, kind: Kind) -> Result<PathBuf> {
 
 fn avif_encoder(r: &Runner, orientation: u64) -> Command {
     let mut cmd = r.tools.command("avifenc");
-    cmd.args(["-j", "1", "-s", "4", "-q", "60", "-d", "10"]);
+    cmd.args(["-j", "1", "-s", "4", "-q", "68", "-d", "10"]);
     // libavif imports the JPEG orientation automatically. Supply the same
     // transform for PNG input, whose EXIF orientation libavif ignores.
     let transform: &[&str] = match orientation {

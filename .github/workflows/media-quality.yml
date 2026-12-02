@@ -1,0 +1,43 @@
+name: Media quality
+
+on:
+  push:
+    paths:
+      - 'src-tauri/**'
+      - 'scripts/build-media.py'
+      - 'scripts/media-sources.json'
+      - '.github/workflows/media-quality.yml'
+  pull_request:
+    paths:
+      - 'src-tauri/**'
+      - 'scripts/build-media.py'
+      - 'scripts/media-sources.json'
+      - '.github/workflows/media-quality.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Set up test tools
+        run: |
+          brew install cmake ninja pkgconf ffmpeg-full
+          rustup toolchain install stable --profile minimal
+      - name: Build the pinned Plume encoders
+        run: python scripts/build-media.py --arch arm64
+      - name: Check image and video quality
+        env:
+          PLUME_TEST_ENGINE_BIN: ${{ github.workspace }}/src-tauri/target/engines-arm64/bundle/bin
+        run: |
+          export PLUME_VMAF_FFMPEG="$(brew --prefix ffmpeg-full)/bin/ffmpeg"
+          cargo +stable test --locked --manifest-path src-tauri/Cargo.toml quality_regression -- --ignored --nocapture
