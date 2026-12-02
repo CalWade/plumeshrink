@@ -6,12 +6,13 @@ use crate::{
     process::Runner,
     scan::{Entry, Kind},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    process::Command,
 };
 
 pub fn digest(path: &Path) -> Result<[u8; 32]> {
@@ -44,6 +45,100 @@ fn pixels(r: &Runner, path: &Path) -> Result<Vec<u8>> {
     )
 }
 
+fn png_has_workflow(path: &Path) -> Result<bool> {
+    let file = File::open(path)?;
+    let mut remaining = file
+        .metadata()?
+        .len()
+        .checked_sub(8)
+        .context("PNG header")?;
+    let mut file = BufReader::new(file);
+    file.seek(SeekFrom::Start(8))?; // PNG signature was checked during scanning.
+    loop {
+        let mut header = [0; 8];
+        file.read_exact(&mut header)?;
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let chunk_size = 12 + u64::from(length);
+        ensure!(chunk_size <= remaining, "invalid PNG chunk length");
+        let mut unread = i64::from(length) + 4; // Include the CRC.
+        match &header[4..] {
+            b"IEND" => return Ok(false),
+            b"tEXt" | b"zTXt" | b"iTXt" => {
+                // All three text chunks begin with an uncompressed keyword.
+                let mut prefix = [0; 80];
+                let prefix = &mut prefix[..(length.min(80) as usize)];
+                file.read_exact(prefix)?;
+                if let Some(end) = prefix.iter().position(|&byte| byte == 0) {
+                    if matches!(&prefix[..end], b"workflow" | b"prompt") {
+                        return Ok(true);
+                    }
+                }
+                unread -= prefix.len() as i64;
+            }
+            _ => {}
+        }
+        file.seek_relative(unread)?;
+        remaining -= chunk_size;
+    }
+}
+
+fn tiff_has_photoshop_data(path: &Path) -> Result<bool> {
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut file = BufReader::new(file);
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    let little_endian = matches!(&magic, b"II*\0" | b"II+\0");
+    let integer = |bytes: &[u8]| {
+        let mut padded = [0; 8];
+        if little_endian {
+            padded[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(padded)
+        } else {
+            padded[8 - bytes.len()..].copy_from_slice(bytes);
+            u64::from_be_bytes(padded)
+        }
+    };
+    let mut word = [0; 8];
+    let (offset, count_width, entry_width) = match &magic {
+        b"II*\0" | b"MM\0*" => {
+            file.read_exact(&mut word[..4])?;
+            (integer(&word[..4]), 2, 12)
+        }
+        b"II+\0" | b"MM\0+" => {
+            file.read_exact(&mut word[..4])?;
+            ensure!(
+                integer(&word[..2]) == 8 && word[2..4] == [0, 0],
+                "invalid BigTIFF header"
+            );
+            file.read_exact(&mut word)?;
+            (integer(&word), 8, 20)
+        }
+        _ => return Ok(false),
+    };
+    ensure!(
+        offset > 0 && offset < length,
+        "invalid TIFF directory offset"
+    );
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut word[..count_width])?;
+    let count = integer(&word[..count_width]);
+    ensure!(
+        count <= 65_536
+            && count * entry_width <= length.saturating_sub(offset + count_width as u64),
+        "invalid TIFF directory"
+    );
+    for _ in 0..count {
+        file.read_exact(&mut word[..2])?;
+        if integer(&word[..2]) == 0x935c {
+            // Photoshop ImageSourceData
+            return Ok(true);
+        }
+        file.seek_relative(entry_width as i64 - 2)?;
+    }
+    Ok(false)
+}
+
 fn input_file(source: &Path, stage: &Path, kind: Kind) -> Result<PathBuf> {
     let ext = match kind {
         Kind::Png => "png",
@@ -58,6 +153,25 @@ fn input_file(source: &Path, stage: &Path, kind: Kind) -> Result<PathBuf> {
     let alias = stage.join(format!("input.{ext}"));
     std::os::unix::fs::symlink(source, &alias)?;
     Ok(alias)
+}
+
+fn avif_encoder(r: &Runner, orientation: u64) -> Command {
+    let mut cmd = r.tools.command("avifenc");
+    cmd.args(["-j", "1", "-s", "4", "-q", "60", "-d", "10"]);
+    // libavif imports the JPEG orientation automatically. Supply the same
+    // transform for PNG input, whose EXIF orientation libavif ignores.
+    let transform: &[&str] = match orientation {
+        2 => &["--imir", "1"],
+        3 => &["--irot", "2"],
+        4 => &["--imir", "0"],
+        5 => &["--irot", "1", "--imir", "0"],
+        6 => &["--irot", "3"],
+        7 => &["--irot", "3", "--imir", "0"],
+        8 => &["--irot", "1"],
+        _ => &[],
+    };
+    cmd.args(transform);
+    cmd
 }
 
 fn repack_jpeg(r: &Runner, source: &Path, stage: &Path, reason: &'static str) -> Result<Decision> {
@@ -101,21 +215,34 @@ pub fn encode(
     if entry.kind == Kind::Raw {
         return Ok(Keep("raw"));
     }
+    if entry.kind == Kind::Tiff && tiff_has_photoshop_data(source).context("metadata")? {
+        return Ok(Keep("layeredTiff"));
+    }
+    if entry.kind == Kind::Png && png_has_workflow(source).context("metadata")? {
+        return Ok(Keep("pngWorkflow"));
+    }
+    let protection = metadata::photo_protection(r, source, entry.kind).context("metadata")?;
+    if let Some(reason) = protection.filter(|&reason| reason != "multiFrame") {
+        return Ok(Keep(reason));
+    }
+    let archive = options.mode == Mode::Archive;
     if matches!(entry.kind, Kind::Jxl | Kind::Avif) {
         return Ok(Keep("modern"));
     }
-    let archive = options.mode == Mode::Archive;
     if archive && entry.live {
         return Ok(Keep("livePhoto"));
     }
-    if archive && !matches!(entry.kind, Kind::Jpeg | Kind::Png | Kind::Tiff | Kind::Bmp) {
-        return Ok(Keep("modern"));
-    }
     let alias = input_file(source, stage, entry.kind)?;
     let info = native::image(&alias).context("damaged")?;
+    if info.cmyk {
+        return Ok(Keep("printColor"));
+    }
     let reader = native::ImageSource::open(&alias)?;
-    if reader.auxiliary() {
-        return Ok(Keep("auxiliary"));
+    if let Some(reason) = reader.auxiliary_protection().or(protection) {
+        return Ok(Keep(reason));
+    }
+    if archive && !matches!(entry.kind, Kind::Jpeg | Kind::Png | Kind::Tiff | Kind::Bmp) {
+        return Ok(Keep("modern"));
     }
     let animation = info.frames > 1 && matches!(entry.kind, Kind::Gif | Kind::Png | Kind::Webp);
     if info.frames > 1 && (!animation || archive) {
@@ -140,21 +267,8 @@ pub fn encode(
         count => count.to_string(),
     };
     if animation {
-        let mut cmd = r.tools.command("avifenc");
-        cmd.args([
-            "-j",
-            "1",
-            "-s",
-            "4",
-            "-q",
-            "60",
-            "-d",
-            "10",
-            "--timescale",
-            "1000",
-            "--repetition-count",
-            &repetitions,
-        ]);
+        let mut cmd = avif_encoder(r, info.orientation);
+        cmd.args(["--timescale", "1000", "--repetition-count", &repetitions]);
         for index in 0..info.frames {
             r.check()?;
             let frame = stage.join(format!("frame-{index}.png"));
@@ -191,13 +305,7 @@ pub fn encode(
                 "--compress_boxes=0",
             ]))?;
         } else {
-            r.run(
-                r.tools
-                    .command("avifenc")
-                    .args(["-j", "1", "-s", "4", "-q", "60", "-d", "10"])
-                    .arg(input)
-                    .arg(&target),
-            )?;
+            r.run(avif_encoder(r, info.orientation).arg(input).arg(&target))?;
         }
     }
     (r.progress)(FileProgress::Checking);
@@ -231,7 +339,8 @@ pub fn encode(
                 .arg(&decoded),
         )?;
         let out = native::image(&decoded).context("quality")?;
-        if (out.width, out.height) != (info.width, info.height) || (info.alpha && !out.alpha) {
+        // avifdec renders the container rotation and mirroring into the output pixels.
+        if (out.width, out.height) != info.display_size() || (info.alpha && !out.alpha) {
             bail!("quality");
         }
         if animation {
@@ -259,4 +368,36 @@ pub fn encode(
         target,
         if archive { "lossless" } else { "photo" },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_png_workflow_keywords_after_image_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let png = dir.path().join("image.png");
+        let chunk = |png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            png.extend((data.len() as u32).to_be_bytes());
+            png.extend(kind);
+            png.extend(data);
+            png.extend([0; 4]); // The header probe does not decode data or read CRCs.
+        };
+        let mut prefix = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut prefix, b"IDAT", b"sample");
+        for (kind, text, expected) in [
+            (b"tEXt", &b"Comment\0workflow"[..], false),
+            (b"tEXt", &b"workflow\0{}"[..], true),
+            (b"iTXt", &b"prompt\0\0\0\0\0{}"[..], true),
+            (b"zTXt", &b"workflow\0\0"[..], true),
+        ] {
+            let mut bytes = prefix.clone();
+            chunk(&mut bytes, kind, text);
+            chunk(&mut bytes, b"IEND", b"");
+            fs::write(&png, bytes)?;
+            assert_eq!(png_has_workflow(&png)?, expected);
+        }
+        Ok(())
+    }
 }

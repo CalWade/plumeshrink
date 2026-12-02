@@ -1,6 +1,7 @@
 use crate::{
     adobe::Resources,
     process::{Runner, Tools},
+    scan::Kind,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -149,6 +150,58 @@ pub fn live_identifiers(
     Ok(identifiers)
 }
 
+pub fn photo_protection(r: &Runner, source: &Path, kind: Kind) -> Result<Option<&'static str>> {
+    if !matches!(kind, Kind::Jpeg | Kind::Heic | Kind::Avif) {
+        return Ok(None);
+    }
+    let output = r.run(
+        r.tools
+            .command("exiftool")
+            .args([
+                "-fast",
+                "-j",
+                "-G1",
+                "-n",
+                "-XMP-GCamera:MotionPhoto",
+                "-XMP-GCamera:MicroVideo",
+                "-XMP-GCamera:MicroVideoOffset",
+                "-XMP-GContainer:DirectoryItemSemantic",
+                "-XMP-hdrgm:Version",
+                "-MPF0:NumberOfImages",
+                "-File:ColorComponents",
+            ])
+            .arg(source),
+    )?;
+    let photos: Vec<Value> = serde_json::from_slice(&output)?;
+    let tags = photos.first().context("metadata")?;
+    let semantic = &tags["XMP-GContainer:DirectoryItemSemantic"];
+    let contains_item = |kind: &str| {
+        semantic == kind
+            || semantic
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item == kind))
+    };
+    if tags["XMP-GCamera:MotionPhoto"] == 1
+        || tags["XMP-GCamera:MicroVideo"] == 1
+        || tags["XMP-GCamera:MicroVideoOffset"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        || contains_item("MotionPhoto")
+    {
+        return Ok(Some("androidMotionPhoto"));
+    }
+    if !tags["XMP-hdrgm:Version"].is_null() || contains_item("GainMap") {
+        return Ok(Some("photoGainMap"));
+    }
+    if tags["File:ColorComponents"] == 4 {
+        return Ok(Some("printColor"));
+    }
+    if tags["MPF0:NumberOfImages"].as_u64().is_some_and(|n| n > 1) {
+        return Ok(Some("multiFrame"));
+    }
+    Ok(None)
+}
+
 pub fn has_content_credentials(runner: &Runner, source: &Path) -> Result<bool> {
     // A C2PA manifest store has this JUMBF content-type UUID. Read every box,
     // since ExifTool's default is to return only the last tag of the same name.
@@ -167,6 +220,10 @@ pub fn has_content_credentials(runner: &Runner, source: &Path) -> Result<bool> {
 pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Result<()> {
     let avif = target.extension().is_some_and(|ext| ext == "avif");
     let mut source_tags = read(runner, source, avif)?;
+    if avif {
+        // libavif moves the primary image's EXIF orientation to irot/imir.
+        source_tags.remove("Orientation");
+    }
     if matches!(
         target.extension().and_then(|v| v.to_str()),
         Some("mkv" | "mp4")
@@ -196,7 +253,7 @@ pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Res
         if avif {
             // AVIF can carry legacy IPTC in its EXIF item. Copy the original XMP
             // packet as a block so a field-level rewrite doesn't change its history.
-            write.args(["-XMP", "-IFD0:IPTC-NAA<IPTC"]);
+            write.args(["-XMP", "-IFD0:IPTC-NAA<IPTC", "--IFD0:Orientation"]);
         }
         runner.run(write.arg(target))?;
         if !contains(&source_tags, &read(runner, target, avif)?) {

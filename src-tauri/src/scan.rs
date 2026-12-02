@@ -166,7 +166,7 @@ fn kind(path: &Path) -> std::io::Result<Kind> {
         Photoshop
     } else if b.starts_with(b"FUJIFILMCCD-RAW") {
         Raw
-    } else if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
+    } else if matches!(b.get(..4), Some(b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+")) {
         if raw_suffix || native::image(path).is_some_and(|i| i.kind.contains("camera-raw")) {
             Raw
         } else {

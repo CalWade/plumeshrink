@@ -89,6 +89,7 @@ mod tests {
         process::{Control, Tools},
         scan::Scan,
     };
+    use anyhow::Context;
     #[test]
     fn real_encoders_preserve_tagged_jpeg_and_create_ten_bit_avif() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -133,6 +134,7 @@ mod tests {
                     "-GPSLatitudeRef=N",
                     "-GPSLongitude=121.47",
                     "-GPSLongitudeRef=E",
+                    "-IFD0:Orientation#=6",
                     "-IPTC:CodedCharacterSet=UTF8",
                     "-IPTC:By-line=Legacy IPTC author",
                     "-IPTC:Keywords=车展",
@@ -168,6 +170,16 @@ mod tests {
             )?;
             assert_eq!(String::from_utf8(artist)?.trim(), "Plume QA");
             if mode == Mode::Everyday {
+                let rendered = crate::native::image(&work.path().join("decoded.png"))
+                    .context("decoded image")?;
+                assert_eq!((rendered.width, rendered.height), (256, 384));
+                let orientation = runner.run(
+                    tools
+                        .command("exiftool")
+                        .args(["-s3", "-n", "-IFD0:Orientation"])
+                        .arg(&output),
+                )?;
+                assert_eq!(String::from_utf8(orientation)?.trim(), "1");
                 for tag in ["-IPTC:By-line", "-IPTC:Keywords", "-Photoshop:all", "-XMP"] {
                     let field = |path: &Path| {
                         runner.run(tools.command("exiftool").args(["-b", tag]).arg(path))

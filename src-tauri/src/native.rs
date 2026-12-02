@@ -59,12 +59,24 @@ pub struct Image {
     pub alpha: bool,
     pub depth: u64,
     pub repetitions: u64,
+    pub orientation: u64,
+    pub cmyk: bool,
+}
+
+impl Image {
+    pub fn display_size(&self) -> (u64, u64) {
+        if (5..=8).contains(&self.orientation) {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
 }
 
 pub fn image(path: &Path) -> Option<Image> {
     let path = path_arg(path).ok()?;
     let mut kind = [0i8; 160];
-    let mut values = [0u64; 6];
+    let mut values = [0u64; 8];
     if unsafe {
         plume_image(
             path.as_ptr(),
@@ -87,6 +99,8 @@ pub fn image(path: &Path) -> Option<Image> {
         alpha: values[3] != 0,
         depth: values[4],
         repetitions: values[5],
+        orientation: values[6],
+        cmyk: values[7] != 0,
     })
 }
 
@@ -97,8 +111,12 @@ impl ImageSource {
             .map(Self)
             .ok_or_else(|| io::Error::other("imageDecode"))
     }
-    pub fn auxiliary(&self) -> bool {
-        unsafe { plume_auxiliary(self.0.as_ptr()) != 0 }
+    pub fn auxiliary_protection(&self) -> Option<&'static str> {
+        match unsafe { plume_auxiliary(self.0.as_ptr()) } {
+            2 => Some("photoGainMap"),
+            1 => Some("auxiliary"),
+            _ => None,
+        }
     }
     pub fn frame(&self, index: usize, dest: &Path) -> io::Result<u32> {
         let mut duration = 100;

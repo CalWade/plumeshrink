@@ -40,6 +40,26 @@ export const labels: Record<string, string> = {
     "已跳过整个照片图库。可在「照片」中导出要压缩的文件。",
     "Skipped the entire Photos library. Export the files you want to compress from Photos.",
   ),
+  layeredTiff: t(
+    "已保留分层 TIFF 原件，方便继续编辑图层。",
+    "Kept the layered TIFF so its layers remain editable.",
+  ),
+  pngWorkflow: t(
+    "已保留原 PNG 及其中的工作流或提示词，方便日后使用。",
+    "Kept the PNG with its embedded workflow or prompt.",
+  ),
+  androidMotionPhoto: t(
+    "这张照片内含一段视频，已保留原件。",
+    "This photo contains a video clip. Kept the original.",
+  ),
+  photoGainMap: t(
+    "已原样保留照片中的高光和亮度细节。",
+    "Kept the original photo to preserve its HDR highlights.",
+  ),
+  printColor: t(
+    "已保留印刷原稿和其中的印刷色彩。",
+    "Kept the original image and its print colors.",
+  ),
   modern: t(
     "原图已采用紧凑格式，已原样保留。",
     "The image already uses a compact format.",

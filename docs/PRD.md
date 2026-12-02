@@ -96,6 +96,7 @@
 - 使用 `ffprobe`、ExifTool 或 macOS ImageIO 识别真实编码与内容，防止伪装扩展名触发错误路由。例如 `.jpg` 文件内容实际为 PNG，或 `.mp4` 容器中实际为 AV1 或 HEVC。
 - 提取 Alpha 透明通道、动图帧数（GIF、APNG、动态 WebP）、色彩空间与 HDR 标记（sRGB、Display P3、HDR10、Dolby Vision、HLG），以及视频码率和分辨率。
 - 在同一目录中用主文件名筛选 Live Photo 候选。仅当 JPEG 或 HEIC 静态图与 MOV 的内容标识符一致时，按实况照片处理。
+- 两种模式都保留含 Photoshop 图层数据的 TIFF、内嵌工作流或提示词的 PNG、含视频的 Android 动态照片、带 HDR 增益图的照片及 CMYK 印刷原稿。报告会说明对应的原因。
 
 ### 3.2 原片保险箱（真无损）
 

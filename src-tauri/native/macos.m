@@ -27,6 +27,9 @@ int plume_image(const char *path, char *type, size_t size, uint64_t *values) {
         values[2] = [props[(__bridge id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
         values[3] = [props[(__bridge id)kCGImagePropertyHasAlpha] boolValue];
         values[4] = [props[(__bridge id)kCGImagePropertyDepth] unsignedLongLongValue];
+        values[6] = [props[(__bridge id)kCGImagePropertyOrientation] unsignedLongLongValue];
+        values[7] = [props[(__bridge id)kCGImagePropertyColorModel]
+            isEqualToString:(__bridge NSString *)kCGImagePropertyColorModelCMYK];
         NSDictionary *global = CFBridgingRelease(CGImageSourceCopyProperties(source, NULL));
         values[5] = 0;
         for (NSString *container in @[@"{GIF}", @"{PNG}", @"{WebP}", @"{HEICS}"]) {
@@ -48,12 +51,24 @@ void *plume_open_image(const char *path) {
 }
 void plume_close_image(void *source) { CFRelease(source); }
 
+static int has_auxiliary(CGImageSourceRef source, CFStringRef type) {
+    CFDictionaryRef info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, type);
+    if (!info) return 0;
+    CFRelease(info);
+    return 1;
+}
+
 int plume_auxiliary(void *source) {
-    const CFStringRef types[] = { kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeDepth,
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        if (has_auxiliary(source, kCGImageAuxiliaryDataTypeISOGainMap)) return 2;
+    }
+#endif
+    if (has_auxiliary(source, kCGImageAuxiliaryDataTypeHDRGainMap)) return 2;
+    const CFStringRef types[] = { kCGImageAuxiliaryDataTypeDepth,
         kCGImageAuxiliaryDataTypeDisparity, kCGImageAuxiliaryDataTypePortraitEffectsMatte };
     for (unsigned i = 0; i < sizeof(types)/sizeof(types[0]); i++) {
-        CFDictionaryRef info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, types[i]);
-        if (info) { CFRelease(info); return 1; }
+        if (has_auxiliary(source, types[i])) return 1;
     }
     return 0;
 }
