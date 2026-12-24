@@ -156,6 +156,7 @@ export function useCompression() {
           t("结果字节", "Result bytes"),
           t("处理说明", "Reason"),
           t("输出文件", "Output"),
+          t("技术诊断", "Technical diagnostics"),
         ],
         labels,
       });
@@ -164,9 +165,10 @@ export function useCompression() {
       error.value = message(e);
     }
   }
-  async function reveal() {
+  async function reveal(index?: number) {
     try {
-      await invoke("reveal_output");
+      error.value = "";
+      await invoke("reveal_output", { index: index ?? null });
     } catch (e) {
       error.value = message(e);
     }

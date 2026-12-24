@@ -13,8 +13,8 @@ mod store;
 mod video;
 
 use inspection::{Review, Sessions};
-use model::{Options, Row};
-use queue::{Manager, ScanResult, Snapshot};
+use model::Options;
+use queue::{Manager, ReportRow, ScanResult, Snapshot};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager as _, State};
 
@@ -56,13 +56,16 @@ fn job_status(manager: State<'_, Arc<Manager>>) -> Snapshot {
     manager.snapshot()
 }
 #[tauri::command]
-fn report_rows(manager: State<'_, Arc<Manager>>) -> Vec<Row> {
+fn report_rows(manager: State<'_, Arc<Manager>>) -> Vec<ReportRow> {
     manager.rows()
 }
 #[tauri::command]
-async fn reveal_output(manager: State<'_, Arc<Manager>>) -> Result<(), String> {
+async fn reveal_output(
+    manager: State<'_, Arc<Manager>>,
+    index: Option<usize>,
+) -> Result<(), String> {
     let m = manager.inner().clone();
-    blocking(move || m.reveal()).await
+    blocking(move || m.reveal(index)).await
 }
 #[tauri::command]
 async fn export_csv(

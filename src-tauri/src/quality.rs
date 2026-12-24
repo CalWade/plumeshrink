@@ -77,9 +77,19 @@ mod tests {
                 output: Output::Mirror,
                 speed,
             },
+            &mut None,
         )?;
         match result {
-            Decision::Candidate(path, _) => Ok(Some(path)),
+            Decision::Candidate(path, _) => {
+                let before = fs::metadata(source)?.len();
+                let after = fs::metadata(&path)?.len();
+                println!(
+                    "{} {speed:?} {before} → {after} bytes ({:.1}% saved)",
+                    source.file_name().unwrap().to_string_lossy(),
+                    100.0 * (1.0 - after as f64 / before as f64)
+                );
+                Ok(Some(path))
+            }
             Decision::Keep("hardwareUnavailable") if speed == Speed::Fast => Ok(None),
             Decision::Keep(reason) | Decision::Skip(reason) => {
                 bail!("{}: {reason}", source.display())

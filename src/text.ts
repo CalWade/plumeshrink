@@ -92,6 +92,21 @@ export const labels: Record<string, string> = {
     "视频已经很紧凑，再压缩容易损失细节。",
     "The video is already compact. Re-encoding could lose detail.",
   ),
+  sampleLowGain: t(
+    "已试压三段视频，合计节省不足 8%，已保留原片。",
+    "Three test clips saved less than 8% in total. Kept the original.",
+  ),
+  sampleLowGain4: t(
+    "三个片段合计节省不足 4%，已保留原片。",
+    "Three test clips saved less than 4% in total. Kept the original.",
+  ),
+  sourceVideoTimestamps: t("源画面时间戳冲突，已保留原片。", "Different source pictures share a timestamp. Kept the original."),
+  audioTimestamps: t("音轨时间戳冲突，无法按原顺序写入，已跳过。", "Audio timestamps conflict. Skipped to preserve the original timing."),
+  videoCover: t("无法完整保留内嵌封面，已保留原片。", "Could not preserve the embedded cover. Kept the original."),
+  videoColor: t("无法完整保留原视频的色彩标记，已保留原片。", "Could not preserve the video’s colour information. Kept the original."),
+  videoDisplayMatrix: t("无法完整保留画面的方向和位置，已保留原片。", "Kept the original to preserve the picture’s orientation and position."),
+  videoDisplayMatrixMkv: t("此视频需要使用 MKV 保存，无法完整保留原画面的方向和位置，已保留原片。", "This video requires Matroska, which could not preserve its full display transform. Kept the original."),
+  // Saved reports from earlier versions can still contain this reason.
   videoRateUnknown: t(
     "无法确认视频画面是否适合再次压缩，已保留原片。",
     "Could not determine whether the video should be re-encoded. Kept the original.",
@@ -99,6 +114,14 @@ export const labels: Record<string, string> = {
   subtitleUnsupported: t(
     "压缩输出无法保留这条字幕，已保留含字幕的原片。",
     "Kept the original because the subtitle track could not be carried over.",
+  ),
+  videoTimecode: t(
+    "无法完整保留剪辑用的时间码，已保留原视频。",
+    "Kept the original because its editing timecode could not be preserved.",
+  ),
+  videoTrackUnsupported: t(
+    "输出格式无法容纳原视频中的全部轨道，已保留原视频。",
+    "Kept the original because the output format cannot carry all its tracks.",
   ),
   alphaVideo: t("保留原视频的透明背景。", "Kept the transparent background."),
   hardwareUnavailable: t(
@@ -177,6 +200,7 @@ export const labels: Record<string, string> = {
 export function message(err: unknown) {
   const value = String(err);
   const errors: Record<string, string> = {
+    finderFileMissing: t("找不到这个文件。它可能已被移动或删除。", "This file could not be located. It may have been moved or deleted."),
     selectFolder: t("请选择一个文件夹。", "Choose a folder to continue."),
     photosLibraryFolder: t(
       "请先在「照片」中导出要压缩的文件，再选择导出的文件夹。",

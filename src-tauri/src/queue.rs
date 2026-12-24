@@ -25,6 +25,13 @@ pub struct ScanResult {
     #[serde(flatten)]
     pub preview: Preview,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportRow {
+    #[serde(flatten)]
+    row: Row,
+    media_kind: &'static str,
+}
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -552,50 +559,69 @@ impl Manager {
         }
         Ok(())
     }
-    pub fn rows(&self) -> Vec<Row> {
-        let mut rows = self
-            .state
-            .lock()
-            .unwrap()
-            .job
-            .as_ref()
-            .map(|j| j.rows.clone())
-            .unwrap_or_default();
-        rows.sort_by_key(|r| r.index);
+    pub fn rows(&self) -> Vec<ReportRow> {
+        let state = self.state.lock().unwrap();
+        let Some(job) = &state.job else { return vec![] };
+        let mut rows: Vec<_> = job
+            .rows
+            .iter()
+            .map(|row| {
+                let kind = job
+                    .store
+                    .manifest
+                    .scan
+                    .files
+                    .get(row.index)
+                    .map(|entry| entry.kind);
+                let media_kind = match kind {
+                    Some(Kind::Video) => "video",
+                    Some(k) if k.image() || k == Kind::Photoshop => "image",
+                    _ => "other",
+                };
+                ReportRow {
+                    row: row.clone(),
+                    media_kind,
+                }
+            })
+            .collect();
+        rows.sort_by_key(|r| r.row.index);
         rows
     }
+    fn report_entry(&self, index: usize) -> Result<(Arc<Store>, Row)> {
+        let state = self.state.lock().unwrap();
+        let job = state.job.as_ref().context("reviewUnavailable")?;
+        ensure!(
+            matches!(job.phase.as_str(), "finished" | "cancelled"),
+            "reviewUnavailable"
+        );
+        let row = job
+            .rows
+            .iter()
+            .find(|row| row.index == index)
+            .context("reviewUnavailable")?;
+        Ok((job.store.clone(), row.clone()))
+    }
     pub fn inspect(&self, sessions: &Sessions, index: usize, compatible: bool) -> Result<Review> {
-        let (store, row) = {
-            let state = self.state.lock().unwrap();
-            let job = state.job.as_ref().context("reviewUnavailable")?;
-            ensure!(
-                matches!(job.phase.as_str(), "finished" | "cancelled"),
-                "reviewUnavailable"
-            );
-            let row = job
-                .rows
-                .iter()
-                .find(|row| row.index == index)
-                .context("reviewUnavailable")?;
-            (job.store.clone(), row.clone())
-        };
+        let (store, row) = self.report_entry(index)?;
         sessions.prepare(
             &self.tools,
             ReportMedia::verified(&store, &row)?,
             compatible,
         )
     }
-    pub fn reveal(&self) -> Result<()> {
-        let output = self.snapshot().output.context("noJob")?;
-        ensure!(
-            std::process::Command::new("/usr/bin/open")
-                .arg("-a")
-                .arg("Finder")
-                .arg(output)
-                .status()?
-                .success(),
-            "finder"
-        );
+    fn finder_command(&self, index: Option<usize>) -> Result<std::process::Command> {
+        let target = if let Some(index) = index {
+            let (store, row) = self.report_entry(index)?;
+            store.reveal_target(&row)?
+        } else {
+            self.snapshot().output.context("noJob")?
+        };
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg("-R").arg(target);
+        Ok(command)
+    }
+    pub fn reveal(&self, index: Option<usize>) -> Result<()> {
+        ensure!(self.finder_command(index)?.status()?.success(), "finder");
         Ok(())
     }
     pub fn export(
@@ -604,17 +630,18 @@ impl Manager {
         headers: Vec<String>,
         labels: BTreeMap<String, String>,
     ) -> Result<()> {
-        ensure!(headers.len() == 6, "export");
+        ensure!(matches!(headers.len(), 6 | 7), "export");
+        let include_diagnostics = headers.len() == 7;
         let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("export")?)?;
         use std::io::Write;
         temp.write_all(&[0xef, 0xbb, 0xbf])?;
         {
             let mut writer = csv::Writer::from_writer(&mut temp);
             writer.write_record(headers)?;
-            for r in self.rows() {
+            for ReportRow { row: r, .. } in self.rows() {
                 let status = serde_json::to_value(r.status)?;
                 let label = |key: &str| labels.get(key).cloned().unwrap_or_else(|| key.to_owned());
-                writer.write_record([
+                let mut fields = vec![
                     csv_text(&r.file.to_string_lossy()),
                     label(status.as_str().unwrap_or_default()),
                     r.before.to_string(),
@@ -624,7 +651,17 @@ impl Manager {
                         .as_ref()
                         .map(|p| csv_text(&p.to_string_lossy()))
                         .unwrap_or_default(),
-                ])?;
+                ];
+                if include_diagnostics {
+                    fields.push(
+                        r.diagnostics
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .unwrap_or_default(),
+                    );
+                }
+                writer.write_record(fields)?;
             }
             writer.flush()?;
         }
@@ -763,6 +800,54 @@ mod tests {
     }
 
     #[test]
+    fn finder_selects_the_reported_file_in_both_output_modes() -> Result<()> {
+        let tools = Tools::locate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"))?;
+        for output in [Output::Mirror, Output::InPlace] {
+            let base = tempfile::tempdir()?;
+            let root = base.path().join("input");
+            let relative = Path::new("有空格 的目录/note.xmp");
+            fs::create_dir_all(root.join(relative.parent().unwrap()))?;
+            fs::write(root.join(relative), b"sidecar")?;
+            let manager = Manager::open(base.path().join("state"), tools.clone(), || {})?;
+            let scan = manager.scan(root, output == Output::InPlace, "finder".into())?;
+            manager.start(
+                &scan.id,
+                Options {
+                    mode: Mode::Archive,
+                    output,
+                    speed: Speed::Compact,
+                },
+                true,
+            )?;
+            let done = wait_for(&manager, &["finished"])?;
+            let output_root = done.output.unwrap();
+            let original = done.root.unwrap().join(relative);
+            let target = output_root.join(relative);
+            let check = |index, path: &Path| -> Result<()> {
+                let command = manager.finder_command(index)?;
+                assert_eq!(command.get_program(), "/usr/bin/open");
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    [std::ffi::OsStr::new("-R"), path.as_os_str()]
+                );
+                assert!(path.exists());
+                Ok(())
+            };
+            check(None, &output_root)?;
+            check(Some(0), &target)?;
+            assert_eq!(manager.rows()[0].media_kind, "other");
+            if output == Output::Mirror {
+                fs::remove_file(target)?;
+                check(Some(0), &original)?;
+            }
+            assert!(manager.finder_command(Some(1)).is_err());
+            fs::remove_file(original)?;
+            assert!(manager.finder_command(Some(0)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pause_resume_export_and_reopen_completed_queue() -> Result<()> {
         let base = tempfile::tempdir()?;
         let root = base.path().join("input");
@@ -792,6 +877,13 @@ mod tests {
         let csv = base.path().join("report.csv");
         manager.export(&csv, vec!["a".into(); 6], BTreeMap::new())?;
         assert!(fs::read_to_string(csv)?.contains("'=SUM"));
+        let detailed = base.path().join("report-with-diagnostics.csv");
+        manager.export(&detailed, vec!["col".into(); 7], BTreeMap::new())?;
+        let bytes = fs::read(detailed)?;
+        let mut csv = csv::Reader::from_reader(&bytes[3..]);
+        assert_eq!(csv.headers()?.len(), 7);
+        assert!(csv.records().all(|row| row.is_ok_and(|row| row.len() == 7)));
+
         let restored = reopen(manager, data, tools)?;
         assert_eq!(restored.snapshot().phase, "finished");
         assert_eq!(restored.rows().len(), 31);

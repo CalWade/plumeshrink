@@ -138,6 +138,46 @@ impl Runner<'_> {
         self.execute(command, None)
     }
     pub fn execute(&self, command: &mut Command, duration: Option<f64>) -> Result<Vec<u8>> {
+        self.read_output(command, |stdout| {
+            if let Some(seconds) = duration.filter(|n| n.is_finite() && *n > 0.0) {
+                for line in BufReader::new(stdout).lines() {
+                    if let Some(us) = line?
+                        .strip_prefix("out_time_us=")
+                        .and_then(|v| v.parse::<i64>().ok())
+                    {
+                        let fraction = (us as f64 / 1e6 / seconds).clamp(0.0, 1.0);
+                        (self.progress)(FileProgress::Encoding {
+                            fraction: Some(fraction),
+                        });
+                    }
+                }
+                Ok(Vec::new())
+            } else {
+                capture(stdout, 32 * 1024 * 1024)
+            }
+        })
+    }
+
+    /// Stream large probe results without truncating them or delaying cancellation.
+    pub fn read_output<T: Send>(
+        &self,
+        command: &mut Command,
+        read: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send,
+    ) -> Result<T> {
+        Ok(self.collect(command, read)?.0)
+    }
+
+    pub fn log(&self, command: &mut Command) -> Result<String> {
+        let (_, log) =
+            self.collect(command, |mut stdout| io::copy(&mut stdout, &mut io::sink()))?;
+        Ok(String::from_utf8_lossy(&log).into_owned())
+    }
+
+    fn collect<T: Send>(
+        &self,
+        command: &mut Command,
+        read: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send,
+    ) -> Result<(T, Vec<u8>)> {
         self.check()?;
         let name = command.get_program().to_string_lossy().into_owned();
         let mut child = ChildGuard(
@@ -150,24 +190,7 @@ impl Runner<'_> {
         let stdout = child.0.stdout.take().unwrap();
         let stderr = child.0.stderr.take().unwrap();
         thread::scope(|scope| -> Result<_> {
-            let output = scope.spawn(move || -> io::Result<_> {
-                if let Some(seconds) = duration.filter(|n| n.is_finite() && *n > 0.0) {
-                    for line in BufReader::new(stdout).lines() {
-                        if let Some(us) = line?
-                            .strip_prefix("out_time_us=")
-                            .and_then(|v| v.parse::<i64>().ok())
-                        {
-                            let fraction = (us as f64 / 1e6 / seconds).clamp(0.0, 1.0);
-                            (self.progress)(FileProgress::Encoding {
-                                fraction: Some(fraction),
-                            });
-                        }
-                    }
-                    Ok(Vec::new())
-                } else {
-                    capture(stdout, 32 * 1024 * 1024)
-                }
-            });
+            let output = scope.spawn(move || read(stdout));
             let errors = scope.spawn(move || capture(stderr, 256 * 1024));
             let mut checked_at = Instant::now();
             let status = loop {
@@ -202,7 +225,7 @@ impl Runner<'_> {
                     detail.trim()
                 );
             }
-            Ok(output)
+            Ok((output, errors))
         })
     }
 }

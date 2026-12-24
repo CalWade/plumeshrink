@@ -57,8 +57,6 @@ button:disabled {
 .progress-head,
 .stats-line,
 .status,
-.result-math span,
-.search,
 .bottom-actions > span,
 .savings,
 .file-progress-head {
@@ -100,6 +98,23 @@ main {
   width: min(100%, 1000px);
   margin: auto;
   padding: clamp(25px, 4.5vh, 48px) clamp(24px, 5vw, 60px) 34px;
+}
+.report-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: clip;
+}
+.report-shell .appbar { flex: none; height: 52px; }
+.report-shell main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  margin: 0 auto;
+  padding: clamp(12px, 2.3vh, 20px) clamp(18px, 3.2vw, 40px) 16px;
 }
 .intro {
   margin-bottom: 26px;
@@ -324,8 +339,7 @@ select {
 }
 .primary,
 .secondary,
-.text-button,
-.filter {
+.text-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -361,10 +375,7 @@ select {
   opacity: 0.5;
 }
 .bottom-actions,
-.progress-actions,
-.report-actions,
-.filters,
-.pagination {
+.progress-actions {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -380,8 +391,7 @@ select {
   font-size: 12px;
   color: var(--muted);
 }
-.progress-panel,
-.result-summary {
+.progress-panel {
   border: 1px solid #c8d9c8;
   border-radius: 18px;
   background: linear-gradient(115deg, #edf4e7, #e7f0e9);
@@ -391,8 +401,7 @@ select {
 .stats-line {
   justify-content: space-between;
 }
-.progress-head strong,
-.result-summary strong {
+.progress-head strong {
   font-size: 42px;
   font-weight: 630;
   letter-spacing: -0.06em;
@@ -507,34 +516,6 @@ progress::-webkit-progress-value {
 .details-table td {
   overflow-wrap: anywhere;
 }
-.result-summary {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-.result-summary > div {
-  display: grid;
-  gap: 2px;
-}
-.result-summary span {
-  font-size: 13px;
-  color: var(--muted);
-}
-.result-math {
-  text-align: right;
-  gap: 6px !important;
-}
-.result-math b {
-  font-size: 25px;
-  color: var(--green);
-}
-.result-math span {
-  gap: 5px;
-}
-.report-actions {
-  margin: 18px 0 28px;
-  flex-wrap: wrap;
-}
 .text-button {
   color: var(--green);
   padding: 6px 0;
@@ -545,27 +526,6 @@ h2 small {
   font-weight: 500;
   color: var(--muted);
   margin-left: 5px;
-}
-.filters {
-  margin: 12px 0;
-  flex-wrap: wrap;
-}
-.filter,
-.search {
-  border: 1px solid var(--line);
-  border-radius: 18px;
-  background: #fff;
-  font-size: 12px;
-  padding: 5px 9px;
-  gap: 5px;
-}
-.filter[aria-pressed="true"] {
-  background: #e5efdf;
-  border-color: #7b9e83;
-}
-.filter b {
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
 }
 .filter i,
 .status i {
@@ -583,18 +543,6 @@ h2 small {
 }
 .skipped {
   background: #9aaba0;
-}
-.search {
-  margin-left: auto;
-  border-radius: 8px;
-}
-.search input {
-  width: 105px;
-  background: transparent;
-  outline: none;
-}
-.search:focus-within {
-  outline: 2px solid #76a58b;
 }
 .details-table {
   border: 1px solid var(--line);
@@ -637,8 +585,7 @@ td small {
   gap: 5px;
   white-space: nowrap;
 }
-.empty,
-.pagination {
+.empty {
   justify-content: center;
   text-align: center;
   padding: 14px;
@@ -732,15 +679,6 @@ dialog > div {
   }
   .pick {
     display: none;
-  }
-  .search {
-    margin-left: 0;
-  }
-  .result-summary {
-    padding: 18px;
-  }
-  .report-actions .text-button {
-    margin-left: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {

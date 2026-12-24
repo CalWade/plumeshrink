@@ -63,6 +63,7 @@ const phaseName = computed(
 );
 const filePhases = {
   preparing: t("准备中", "Preparing"),
+  sampling: t("片段试压", "Testing clips"),
   encoding: t("编码中", "Encoding"),
   checking: t("校验和写入", "Verifying and saving"),
 };
@@ -85,7 +86,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'report-shell': view === 'report' }">
     <header class="appbar">
       <div class="wordmark">
         <span class="brand-icon"><Feather :size="21" /></span
@@ -365,7 +366,8 @@ onUnmounted(() => {
               <span class="file-name" :title="file.path">{{ file.path }}</span>
               <span class="file-phase">
                 {{ filePhases[file.phase] }}
-                <b v-if="file.fraction != null">
+                <b v-if="file.phase === 'sampling'">{{ file.sample }}/3</b>
+                <b v-else-if="file.fraction != null">
                   {{ Math.floor(file.fraction * 100) }}%
                 </b>
               </span>

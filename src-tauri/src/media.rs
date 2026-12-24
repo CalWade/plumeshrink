@@ -1,5 +1,5 @@
 use crate::{
-    model::Options,
+    model::{Options, VideoDiagnostics},
     picture,
     process::Runner,
     scan::{Entry, Kind},
@@ -63,6 +63,7 @@ pub fn encode(
     src: &Path,
     stage: &Path,
     options: Options,
+    diagnostics: &mut Option<VideoDiagnostics>,
 ) -> Result<Decision> {
     // Older saved queues classified design files as generic images or other files.
     if matches!(
@@ -77,7 +78,7 @@ pub fn encode(
         Kind::Other => Ok(Decision::Skip("nonMedia")),
         Kind::Link => Ok(Decision::Skip("link")),
         Kind::Photoshop | Kind::Suspect | Kind::Unreadable => Ok(Decision::Skip("damaged")),
-        Kind::Video => video::encode(r, entry, src, stage, options),
+        Kind::Video => video::encode(r, entry, src, stage, options, diagnostics),
         _ => picture::encode(r, entry, src, stage, options),
     }
 }
@@ -189,6 +190,7 @@ mod tests {
                     output: Output::Mirror,
                     speed: Speed::Compact,
                 },
+                &mut None,
             )?;
             let Decision::Candidate(output, reason) = result else {
                 anyhow::bail!("expected encoded photo")
@@ -452,6 +454,7 @@ mod tests {
                 output: Output::Mirror,
                 speed: Speed::Compact,
             },
+            &mut None,
         )?;
         let Decision::Candidate(file, _) = result else {
             anyhow::bail!("animation was not encoded")
@@ -528,6 +531,7 @@ mod tests {
                         output: Output::Mirror,
                         speed: Speed::Compact,
                     },
+                    &mut None,
                 )
                 .map_err(|err| anyhow::anyhow!("{} ({mode:?}): {err:#}", entry.path.display()))?;
                 assert!(

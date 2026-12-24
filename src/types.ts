@@ -13,17 +13,33 @@ export type Preview = {
   recommended: number;
 };
 export type Status = "compressed" | "kept" | "skipped";
+export type MediaKind = "image" | "video" | "other";
+export type VideoDiagnostics = {
+  profile: string;
+  stage: "probe" | "fileAccess" | "publication" | "admission" | "sampling" | "encoding" | "metadata" | "verification" | "sizeGuard" | "complete";
+  track?: string | null;
+  detail?: string | null;
+  candidateBytes?: number | null;
+  sampleGainPercent?: number | null;
+  sampleError?: string | null;
+  durationAdjustment?: { containerSeconds: number | null; videoPacketSeconds: number; effectiveSeconds: number } | null;
+  audioCopyRetries: number[];
+};
 export type Row = {
   index: number;
   file: string;
-  result?: string;
+  result?: string | null;
   status: Status;
   reason: string;
   before: number;
   after: number;
+  mediaKind: MediaKind;
+  processing?: { startedMs: number; durationMs: number };
+  diagnostics?: VideoDiagnostics;
 };
 export type CurrentFile = { path: string } & (
   | { phase: "preparing" | "checking"; fraction?: never }
+  | { phase: "sampling"; sample: number; fraction?: never }
   | { phase: "encoding"; fraction: number | null }
 );
 export type Snapshot = {

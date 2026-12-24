@@ -1,6 +1,8 @@
 use crate::{
     media::{self, Decision},
-    model::{worthwhile, Options, Output, Row, Status},
+    model::{
+        worthwhile, Options, Output, ProcessingTime, Row, Status, VideoDiagnostics, VideoStage,
+    },
     native,
     process::{is_no_space, Runner, DISK},
     scan::{in_photos_library, path_key, Entry, Kind, Scan, Stamp},
@@ -14,7 +16,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -207,6 +209,48 @@ impl Store {
         rows.sort_by_key(|r| r.index);
         Ok(rows)
     }
+    pub fn reveal_target(&self, row: &Row) -> Result<PathBuf> {
+        let manifest = &self.manifest;
+        let entry = manifest
+            .scan
+            .files
+            .get(row.index)
+            .context("finderFileMissing")?;
+        let existing =
+            |root: &Path, id, relative: &Path, expected: Option<Stamp>| -> Option<PathBuf> {
+                if directory_id(root).ok()? != id {
+                    return None;
+                }
+                let parent = safe_dir(root, relative.parent()?, false).ok()?;
+                let path = parent.join(relative.file_name()?);
+                // Reveal the directory entry itself, including skipped links and Photos libraries.
+                let found = fs::symlink_metadata(&path).ok()?;
+                if expected
+                    .is_some_and(|stamp| (stamp.device, stamp.inode) != (found.dev(), found.ino()))
+                {
+                    return None;
+                }
+                Some(path)
+            };
+        let replaced_in_place =
+            manifest.options.output == Output::InPlace && row.status == Status::Compressed;
+        row.result
+            .as_deref()
+            .and_then(|p| existing(&manifest.output, manifest.output_id, p, row.published))
+            .or_else(|| {
+                existing(
+                    &manifest.scan.root,
+                    manifest.source_id,
+                    &entry.path,
+                    if replaced_in_place { entry.stamp } else { None },
+                )
+            })
+            .or_else(|| {
+                let path = row.trashed_original.as_ref()?;
+                (Stamp::read(path).ok()? == entry.stamp?).then(|| path.clone())
+            })
+            .context("finderFileMissing")
+    }
     pub fn recover(&self) -> Result<Vec<Row>> {
         let mut recovered = Vec::new();
         for file in fs::read_dir(self.dir.join("pending"))? {
@@ -389,9 +433,7 @@ impl Store {
             }
         }
         let mut row = p.row.clone();
-        if row.status == Status::Compressed {
-            row.published = Some(p.candidate);
-        }
+        row.published = Some(p.candidate);
         if row.status == Status::Compressed && m.options.output == Output::InPlace {
             let old = if p.swap { &ready } else { &source };
             let old_exists = match fs::symlink_metadata(old) {
@@ -410,6 +452,9 @@ impl Store {
                     let mut kept = p.row.clone();
                     kept.status = Status::Kept;
                     kept.reason = "trashFailed".into();
+                    if let Some(d) = &mut kept.diagnostics {
+                        d.stage = VideoStage::Publication;
+                    }
                     kept.result = Some(entry.path.clone());
                     kept.after = kept.before;
                     return self.finish_pending(kept, &stage);
@@ -419,25 +464,36 @@ impl Store {
         self.finish_pending(row, &stage)
     }
     pub fn run_file(&self, i: usize, r: &Runner) -> Result<Row> {
+        let started_ms = now();
+        let started = Instant::now();
         let m = &self.manifest;
         let e = &m.scan.files[i];
-        let row = |status, reason: &str, result, after| Row {
-            index: i,
-            file: e.path.clone(),
-            status,
-            reason: reason.into(),
-            before: e.size(),
-            after,
-            published: None,
-            trashed_original: None,
-            result,
-        };
+        let row =
+            |status, reason: &str, result, after, diagnostics: Option<VideoDiagnostics>| Row {
+                index: i,
+                file: e.path.clone(),
+                status,
+                reason: reason.into(),
+                before: e.size(),
+                after,
+                processing: Some(ProcessingTime {
+                    started_ms,
+                    duration_ms: (started.elapsed().as_millis() as u64).max(1),
+                }),
+                diagnostics: diagnostics.or_else(|| {
+                    (e.kind == Kind::Video)
+                        .then(|| VideoDiagnostics::new(m.options, VideoStage::FileAccess))
+                }),
+                published: None,
+                trashed_original: None,
+                result,
+            };
         if e.kind == Kind::PhotosLibrary
             || e.path
                 .parent()
                 .is_some_and(|parent| self.protected_library(parent))
         {
-            let result = row(Status::Skipped, "photosLibrary", None, e.size());
+            let result = row(Status::Skipped, "photosLibrary", None, e.size(), None);
             self.record(&result)?;
             return Ok(result);
         }
@@ -458,13 +514,14 @@ impl Store {
                 },
                 None,
                 e.size(),
+                None,
             );
             self.record(&result)?;
             return Ok(result);
         }
         let stamp = e.stamp.unwrap();
         if Stamp::read(&source).ok() != Some(stamp) {
-            let result = row(Status::Skipped, "fileChanged", None, e.size());
+            let result = row(Status::Skipped, "fileChanged", None, e.size(), None);
             self.record(&result)?;
             return Ok(result);
         }
@@ -493,12 +550,13 @@ impl Store {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS)) => false,
             Err(e) => return Err(e.into()),
         };
+        let mut diagnostics = None;
         let encoded = if !writable || locked {
             Ok(Decision::Skip("locked"))
         } else if e.live && !m.scan.live_verified {
             Ok(Decision::Keep("unverifiedLivePhoto"))
         } else {
-            media::encode(r, e, &source, &stage.path, m.options)
+            media::encode(r, e, &source, &stage.path, m.options, &mut diagnostics)
         };
         let decision = match encoded {
             Ok(v) => v,
@@ -509,9 +567,14 @@ impl Store {
                 let reason = error.to_string();
                 match reason.as_str() {
                     "metadata" => Decision::Keep("metadata"),
+                    "videoTimecode" => Decision::Keep("videoTimecode"),
+                    "videoCover" => Decision::Keep("videoCover"),
+                    "videoColor" => Decision::Keep("videoColor"),
+                    "videoDisplayMatrix" => Decision::Keep("videoDisplayMatrix"),
+                    "videoDisplayMatrixMkv" => Decision::Keep("videoDisplayMatrixMkv"),
+                    "sourceVideoTimestamps" => Decision::Keep("sourceVideoTimestamps"),
                     "quality" | "animation" => Decision::Keep("quality"),
                     "hdr" => Decision::Keep("hdr"),
-                    "videoRateUnknown" => Decision::Keep("videoRateUnknown"),
                     "damaged" => Decision::Skip("damaged"),
                     _ => Decision::Skip("encodeFailed"),
                 }
@@ -529,8 +592,15 @@ impl Store {
                 if error.raw_os_error() == Some(libc::ENOSPC) {
                     return Err(error.into());
                 }
+                if let Some(d) = &mut diagnostics {
+                    d.stage = VideoStage::Metadata;
+                    d.detail = Some(error.to_string());
+                }
                 decision = Decision::Keep("metadata");
             } else if !worthwhile(e.size(), fs::metadata(path)?.len()) {
+                if let Some(d) = &mut diagnostics {
+                    d.stage = VideoStage::SizeGuard;
+                }
                 decision = Decision::Keep("smallGain");
             } else {
                 match self.destination(
@@ -552,8 +622,13 @@ impl Store {
             Decision::Keep(reason) => (Status::Kept, reason, None),
             Decision::Skip(reason) => (Status::Skipped, reason, None),
         };
+        if status == Status::Compressed {
+            if let Some(d) = &mut diagnostics {
+                d.stage = VideoStage::Complete;
+            }
+        }
         if content.is_none() && m.options.output == Output::InPlace {
-            let result = row(status, reason, Some(e.path.clone()), e.size());
+            let result = row(status, reason, Some(e.path.clone()), e.size(), diagnostics);
             self.record(&result)?;
             return Ok(result);
         }
@@ -571,7 +646,7 @@ impl Store {
             ensure!(candidate.bytes == stamp.bytes, "fileChanged");
         }
         let swap = m.options.output == Output::InPlace && dest == e.path;
-        let result = row(status, reason, Some(dest), candidate.bytes);
+        let result = row(status, reason, Some(dest), candidate.bytes, diagnostics);
         let op = Pending {
             row: result,
             source: stamp,
@@ -596,6 +671,9 @@ impl Store {
             reason: reason.into(),
             before: e.size(),
             after: e.size(),
+            processing: None,
+            diagnostics: (e.kind == Kind::Video)
+                .then(|| VideoDiagnostics::new(self.manifest.options, VideoStage::FileAccess)),
             published: None,
             trashed_original: None,
         };
@@ -766,6 +844,33 @@ mod tests {
             && r.result.is_none()
             && r.reason == "photosLibrary"));
         assert_eq!(rows.len(), 5);
+        for row in &rows {
+            let expected = row
+                .result
+                .as_ref()
+                .map(|path| out.join(path))
+                .unwrap_or_else(|| store.manifest.scan.root.join(&row.file));
+            assert_eq!(store.reveal_target(row)?, expected);
+            assert!(row.processing.as_ref().is_some_and(|p| p.duration_ms > 0));
+        }
+        let photo = rows
+            .iter()
+            .find(|row| row.status == Status::Compressed)
+            .unwrap();
+        fs::rename(&encoded, out.join("moved.avif"))?;
+        fs::write(
+            &encoded,
+            "a different file now occupies the old output path",
+        )?;
+        assert_eq!(
+            store.reveal_target(photo)?,
+            store.manifest.scan.root.join(&photo.file)
+        );
+        fs::remove_file(&jpg)?;
+        assert_eq!(
+            store.reveal_target(photo).unwrap_err().to_string(),
+            "finderFileMissing"
+        );
         assert!(fs::read_dir(store.dir.join("pending"))?.next().is_none());
         Ok(())
     }
@@ -809,6 +914,8 @@ mod tests {
                             reason: "lossless".into(),
                             before: 18,
                             after: 3,
+                            processing: None,
+                            diagnostics: None,
                             published: None,
                             trashed_original: None,
                         },
@@ -831,6 +938,10 @@ mod tests {
                     })?;
                     if trash_fails {
                         assert_eq!(row.status, Status::Kept);
+                        assert_eq!(
+                            recovered.reveal_target(&row)?,
+                            recovered.manifest.scan.root.join(&name)
+                        );
                         assert_eq!(fs::read(&src)?, b"the original bytes");
                         assert!(swap || !root.join(&dest).exists());
                     } else {
@@ -838,8 +949,15 @@ mod tests {
                         assert_eq!(fs::read(root.join(&dest))?, b"new");
                         assert_eq!(row.trashed_original.as_deref(), Some(trash.as_path()));
                         assert_eq!(row.published, Some(Stamp::read(&root.join(&dest))?));
-                        assert_eq!(fs::read(trash)?, b"the original bytes");
+                        assert_eq!(
+                            recovered.reveal_target(&row)?,
+                            recovered.manifest.output.join(&dest)
+                        );
+                        assert_eq!(fs::read(&trash)?, b"the original bytes");
                         assert!(swap || !src.exists());
+                        fs::rename(root.join(&dest), root.join("moved-output"))?;
+                        fs::write(root.join(&dest), "a different file")?;
+                        assert_eq!(recovered.reveal_target(&row)?, trash);
                     }
                     assert_eq!(recovered.rows()?.len(), 1);
                     assert!(!stage.exists() && !store.pending(0).exists());
@@ -878,6 +996,8 @@ mod tests {
                 reason: "lossless".into(),
                 before: 8,
                 after: 3,
+                processing: None,
+                diagnostics: None,
                 published: None,
                 trashed_original: None,
             },

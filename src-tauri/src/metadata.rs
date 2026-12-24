@@ -203,6 +203,22 @@ pub fn photo_protection(r: &Runner, source: &Path, kind: Kind) -> Result<Option<
     Ok(None)
 }
 
+fn xmp_digest(runner: &Runner, path: &Path) -> Result<Option<[u8; 32]>> {
+    use sha2::{Digest, Sha256};
+    runner.read_output(
+        runner
+            .tools
+            .command("exiftool")
+            .args(["-a", "-b", "-XMP"])
+            .arg(path),
+        |mut reader| {
+            let mut digest = Sha256::new();
+            let bytes = std::io::copy(&mut reader, &mut digest)?;
+            Ok((bytes > 0).then(|| digest.finalize().into()))
+        },
+    )
+}
+
 pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Result<()> {
     let avif = target.extension().is_some_and(|ext| ext == "avif");
     let mut source_tags = read(runner, source, avif)?;
@@ -210,10 +226,11 @@ pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Res
         // libavif moves the primary image's EXIF orientation to irot/imir.
         source_tags.remove("Orientation");
     }
-    if matches!(
+    let video = matches!(
         target.extension().and_then(|v| v.to_str()),
         Some("mkv" | "mp4")
-    ) {
+    );
+    if video {
         // QuickTime and Matroska expose video color fields under different tag names.
         // The video path compares ffprobe's normalized primaries, transfer, matrix and range.
         source_tags.remove("ColorPrimaries");
@@ -230,12 +247,25 @@ pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Res
     } else {
         None
     };
-    if !source_tags.is_empty() && !contains(&source_tags, &read(runner, target, avif)?) {
+    let source_xmp = if video {
+        xmp_digest(runner, source)?
+    } else {
+        None
+    };
+    let xmp_changed = source_xmp.is_some() && xmp_digest(runner, target)? != source_xmp;
+    if xmp_changed
+        || (!source_tags.is_empty() && !contains(&source_tags, &read(runner, target, avif)?))
+    {
         let mut write = runner.tools.command("exiftool");
         write
             .args(["-overwrite_original", "-TagsFromFile"])
             .arg(source)
             .args(["-all:all", "-icc_profile"]);
+        if source_xmp.is_some() {
+            // Copy the packet itself, including its toolkit and edit history.
+            // Other tag groups can still be transferred field by field.
+            write.args(["--XMP:all", "-XMP"]);
+        }
         if avif {
             // AVIF can carry legacy IPTC in its EXIF item. Copy the original XMP
             // packet as a block so a field-level rewrite doesn't change its history.
@@ -247,7 +277,9 @@ pub fn inherit(runner: &Runner, source: &Path, target: &Path, live: bool) -> Res
             ]);
         }
         runner.run(write.arg(target))?;
-        if !contains(&source_tags, &read(runner, target, avif)?) {
+        if !contains(&source_tags, &read(runner, target, avif)?)
+            || (source_xmp.is_some() && xmp_digest(runner, target)? != source_xmp)
+        {
             bail!("metadata")
         }
     }
