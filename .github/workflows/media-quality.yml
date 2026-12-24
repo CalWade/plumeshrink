@@ -26,6 +26,8 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -35,9 +37,10 @@ jobs:
           rustup toolchain install stable --profile minimal
       - name: Build the pinned Plume encoders
         run: python scripts/build-media.py --arch arm64
-      - name: Check image and video quality
+      - name: Run Rust tests and measure image and video quality
         env:
           PLUME_TEST_ENGINE_BIN: ${{ github.workspace }}/src-tauri/target/engines-arm64/bundle/bin
         run: |
           export PLUME_VMAF_FFMPEG="$(brew --prefix ffmpeg-full)/bin/ffmpeg"
+          cargo +stable test --locked --manifest-path src-tauri/Cargo.toml
           cargo +stable test --locked --manifest-path src-tauri/Cargo.toml quality_regression -- --ignored --nocapture
