@@ -44,7 +44,7 @@
     "sha256": "464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
   },
   "exiftool": {
-    "url": "https://downloads.sourceforge.net/project/exiftool/Image-ExifTool-13.55.tar.gz",
+    "url": "https://backpan.perl.org/authors/id/E/EX/EXIFTOOL/Image-ExifTool-13.55.tar.gz",
     "sha256": "5f4c81d34ad406538c2871ad72dbfceb5d9b412b2f16cbbeb4d712d270846667"
   }
 }
