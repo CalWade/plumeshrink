@@ -87,8 +87,15 @@ func compare(_ source: String, _ output: String) async throws {
     guard a == b else { throw Mismatch("Transformed corners differ: \(a) → \(b)") }
     let duration = try await original.load(.duration).seconds
     guard duration.isFinite && duration > 0 else { throw Mismatch("Invalid source duration") }
-    let before = try await renderedFrames(original, at: [0.2, 0.5, 0.8].map { duration * $0 })
-    let after = try await renderedFrames(encoded, at: before.map { $0.time })
+    let before, after: [PresentedFrame]
+    do {
+        before = try await renderedFrames(original, at: [0.2, 0.5, 0.8].map { duration * $0 })
+        after = try await renderedFrames(encoded, at: before.map { $0.time })
+    } catch let error as AVError where error.code == .decoderNotFound {
+        // Some macOS VMs report isDecodable but fail when the reader starts.
+        // Both real tracks must have passed the geometry check above.
+        throw DecoderUnavailable()
+    }
     var errors: [Double] = []
     for (ref, out) in zip(before, after) {
         guard ref.width == out.width, ref.height == out.height else {
